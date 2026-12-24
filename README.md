@@ -2,49 +2,42 @@
 
 <img src="https://get.abliter8.ai/doc-assets/github-readme-header.png" alt="abliter8" width="700" />
 
-# Strata FITQ2 for Radeon
+# NemoChonk Nano 95B on Radeon · FITQ2 1.90 and 3.15 bpw
 
-**Check the NemoChonk 1.90 bpw kernels and a host RAM refill on Linux before downloading a model.**
+**Compare two real Strata checkpoints on a 24 GB RX 7900 XTX or a 16 GB RX 6800. Test optional BreadChonk and s125 speculative decoding with the same prompts.**
 
 <img src="https://img.shields.io/badge/Linux-HIP-FF093A?style=flat-square" alt="Linux HIP" />
-<img src="https://img.shields.io/badge/status-hardware%20test-FF093A?style=flat-square" alt="Hardware test" />
+<img src="https://img.shields.io/badge/weights-public%20preview-FF093A?style=flat-square" alt="Public preview weights" />
 
 </div>
 
 ---
 
+<a name="overview"></a>
+## <img src="https://get.abliter8.ai/doc-assets/overview-intro.png" alt="Overview" height="58">
+
+**Start with 3.15 bpw for quality on a 24 GB card.** Compare it against 1.90 bpw to see how much faster a larger expert cache makes your actual workload. On a 16 GB card, start with 1.90. Both use a single GPU with system RAM for the experts that do not fit. On an external GPU, transfer speed and the cache hit rate matter as much as the card's local memory bandwidth.
+
+The 3.15 checkpoint had **0.00406 median KLD** against the original model on a held-out response trace. The 1.90 checkpoint scored **0.02572** on that same trace. Lower means closer to the original token probabilities. The smaller tier scored 30/40 on a separate knowledge test with retrieval, below its target of 32/40. Both are preview weights.
+
 <a name="quickstart"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/quickstart.png" alt="How to start" height="58">
 
-Use Linux with a working AMD compute driver, read and write access to `/dev/kfd` and your AMD render node, Python 3 and the ROCm HIP compiler. Run as your normal user.
-
-**RX 7900 XTX**
+### Download both models
 
 ```bash
 git clone https://github.com/abliter8-ai/strata-fitq2-radeon.git
 cd strata-fitq2-radeon
-GPU_ARCH=gfx1100 ./check.sh
-```
-
-**RX 6800** uses the same checkout. Change the last line to `GPU_ARCH=gfx1030 ./check.sh`.
-
-For a machine with rootless Podman and no local HIP compiler, use `./container.sh` from the checkout. The first run downloads a pinned build image. The test runs offline inside it. On a 7900 XTX plus 780M system, `GPU_ARCH=gfx1100` selects the discrete GPU. The launcher checks its PCI identity again after isolation and stops on a mismatch. For multiple cards of the same type, select one with [ROCR_VISIBLE_DEVICES](https://rocm.docs.amd.com/en/latest/reference/system-optimization/gpu-isolation.html). Check the GPU printed at startup.
-
-For an external GPU, check the selected device, the pinned host copy rate and the PCIe link snapshot in the summary. A link can change speed while idle. The copy test measures one repeated slab and excludes inference.
-
-**Optional idle check** — if a dock has trouble resuming on Linux, run `TEST_IDLE_SECONDS=600 GPU_ARCH=gfx1100 ./check.sh` or use the same prefix with `./container.sh`. The first GPU process exits. After ten minutes the script reads the Linux runtime state, rechecks the PCI address and reruns the test on the same GPU. Include `wake.json` if produced. The test leaves power settings alone. A device that stayed active exercised reopening only.
-
-**What to send back** — the two small files under the printed `results/run.*/` directory, `result.json` and `summary.txt`. If compilation fails, send the first error and your ROCm version. Nothing gets uploaded automatically.
-
-### Stage the real weights
-
-```bash
 python3 stage.py --breadchonk
 ```
 
-[The downloader](stage.py) resumes interrupted transfers and checks every SHA-256 against [pinned revisions](weights.json). It needs Python 3, curl, internet access and about 65 GiB for both full downloads. No login is required. Omit `--breadchonk` to skip the optional adapter. Use `--tier 1.90` or `--tier 3.15` for one pack. Keep each s125 head with its matching pack. [AGENTS.md](AGENTS.md) gives a testing agent the comparison procedure.
+[The downloader](stage.py) stages both main packs, both matching s125 heads, the tokenizer and the optional adapter. Allow **65 GiB** for the files plus space for the build. Python 3 and curl are required. No Hub login is needed. Rerun after an interruption to resume and verify [SHA-256 checksums](weights.json). Omit `--breadchonk` to skip the adapter. Use `--tier 1.90` or `--tier 3.15` for one model.
 
-**Preview status.** The 1.90 source scored 30/40 on the knowledge section of a separate evaluation with retrieval enabled, below the 32/40 goal. Neither tier has a confirmed desktop Radeon score here. Source fidelity, model behavior and execution speed are separate checks.
+### Compare on the same machine
+
+Start with the unmodified packs and the same 8K context. Compare prompt processing, time to the first token, sustained generation, answer quality and expert traffic. Add s125 and BreadChonk separately to see what each changes. A testing agent should follow [AGENTS.md](AGENTS.md).
+
+**Current status.** The 1.90 pack generated real answers on a Radeon 8060S under a simulated 24 GB memory budget. Validation of the paired Linux runner is in progress. The two desktop cards still need physical testing. Use the FITQ2-aware Strata build for these weights.
 
 ### How 38.16 GiB fits on a 24 GB GPU
 
@@ -65,31 +58,24 @@ The 7900 XTX can read local VRAM much faster than the dock can move new data fro
 
 The adapter is about 70 MiB and affects 88 projections. It leaves the original files unchanged. Compare time to a correct, complete answer, output length and quality. A shorter answer can finish sooner even at the same decode rate. The runtime adapter and the separately premerged `-loaf` checkpoints can produce different answers because the order of quantization and adaptation differs. Never apply the adapter twice.
 
-<a name="overview"></a>
-## <img src="https://get.abliter8.ai/doc-assets/overview-intro.png" alt="Overview" height="58">
+### What s125 MTP changes
 
-[The fixture generator](fixture.py) builds synthetic weights with the shapes and code IDs of three routed experts, one rank-3 adapter and one dense projection. [The test](check.sh) compares GPU output with a CPU reference, then checks that restoring a missing expert from pinned host memory preserves the result. It needs no model files or Hub credentials.
+The optional draft head proposes likely next tokens. The full model checks them together. Accepted drafts can save work, while rejected drafts and the extra VRAM cost can slow generation. Compare greedy output IDs and time per completed answer with MTP off, then with one and two draft tokens. Use the s125 file from the same directory as the main weights.
 
-| GPU | Compiler target | Test status |
-|---|---|---|
-| RX 6800, 16 GB | `gfx1030` | Compiled. Hardware run pending |
-| RX 7900 XTX, 24 GB | `gfx1100` | Compiled. Hardware run pending |
-| Radeon 8060S, Strix Halo | `gfx1151` | All six numerical checks and the refill passed |
-| RX 9060 XT | `gfx1200` | Compiled. Hardware run pending |
-
-> [!IMPORTANT]
-> A pass covers these kernels and the copy path. Full model generation, cache hit rate and tokens per second require a separate test. The 8060S uses shared physical memory. A discrete GPU makes the host transfer over PCIe.
-
-<a name="checks"></a>
+<a name="placement"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/features-whatitdoes.png" alt="What it does" height="58">
 
-- Three expert pairs at 2, 1.75 and 1.5 bits, a rank-3 LoRA residual, FP32 decode and BF16 prefill. The expert and projection checks require cosine of at least 0.9998 and relative L2 below 0.003. The LoRA check requires at least 0.9999 and below 0.0001 respectively.
-- One cold expert is cleared on the GPU. The test times 64 copies of its 1,218,560 bytes from pinned memory and reruns the missing work. The maximum absolute difference must be below 0.02. The repeated copy rate is a diagnostic for that link and buffer size.
-- [The coverage calculator](profiles/coverage.py) ranks 14,336 expert pairs by recorded selections per byte. It uses 55,050,240 selections from 196,608 public calibration tokens and only the byte lengths of the 1.90 and 3.15 bpw expert slabs. It reports the fraction of these historical selections covered at startup. It does not predict hit rates for a new prompt.
+[The coverage calculator](profiles/coverage.py) ranks 14,336 expert pairs by recorded selections per byte. It uses 55,050,240 selections from 196,608 public calibration tokens and only the byte lengths of the 1.90 and 3.15 bpw expert slabs. It reports the fraction of these historical selections covered at startup. It does not predict hit rates for a new prompt.
 
 Pass the GiB available for **hot experts alone**, after accounting for the trunk, context, scratch space and other users of VRAM. Compare two example budgets with `python3 profiles/coverage.py 8` and `python3 profiles/coverage.py 16`. These budgets cover 71.42% and 97.59% of the recorded selections. Ranking by smallest slab first covers 19.84% and 64.01% respectively.
 
 For 3.15 bpw, run `python3 profiles/coverage.py 16 --tier 3.15`. A 16 GiB hot region holds 6,471 pairs and covers 78.43% of recorded selections. About 16.65 GiB of expert weights remain outside the hot region. The static replay estimates 138.10 MiB of cold expert traffic per token. Sequential reuse, promotion and eviction can all change that figure.
+
+### Troubleshooting the GPU and dock
+
+Use `GPU_ARCH=gfx1100 ./check.sh` for a 7900 XTX or `GPU_ARCH=gfx1030 ./check.sh` for a 6800. An optional [Podman check](container.sh) provides a pinned compiler environment. This short synthetic diagnostic checks integer math and a pinned RAM refill. It does not measure model speed.
+
+The selector checks PCI identity to avoid using a 780M by mistake. If more than one device matches, use [ROCR_VISIBLE_DEVICES](https://rocm.docs.amd.com/en/latest/reference/system-optimization/gpu-isolation.html). For a suspected Linux wake issue, `TEST_IDLE_SECONDS=600 GPU_ARCH=gfx1100 ./check.sh` closes the test, waits ten minutes, verifies the same GPU and repeats. It leaves power settings unchanged. The diagnostic writes `result.json`, `summary.txt` and an optional `wake.json` under `results/`. No automatic uploads.
 
 <a name="credits"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/acknowledgements.png" alt="Acknowledgements" height="58">
