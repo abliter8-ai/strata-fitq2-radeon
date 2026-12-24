@@ -12,5 +12,5 @@ done
 (( ${#devices[@]} > 2 )) || { echo 'No AMD render node found.' >&2; exit 2; }
 podman image exists "$image" || podman pull "$image"
 podman run --rm --network none --user 0:0 --group-add keep-groups \
-    "${devices[@]}" --env ROCR_VISIBLE_DEVICES --env GPU_ARCH --entrypoint bash \
+    "${devices[@]}" --env ROCR_VISIBLE_DEVICES --env GPU_ARCH --env TEST_IDLE_SECONDS --entrypoint bash \
     -v "$PWD:/src:Z" -w /src "$image" ./check.sh

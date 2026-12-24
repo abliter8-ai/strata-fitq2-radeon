@@ -133,6 +133,19 @@ static Metric compare_vec(const double* ref, const float* got, size_t n) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--devices") == 0) {
+        int count = 0;
+        CK(hipGetDeviceCount(&count));
+        for (int i = 0; i < count; ++i) {
+            hipDeviceProp_t p{};
+            char bus[32]{};
+            CK(hipGetDeviceProperties(&p, i));
+            CK(hipDeviceGetPCIBusId(bus, sizeof(bus), i));
+            std::printf("%d %s %s %llu\n", i, p.gcnArchName, bus,
+                        static_cast<unsigned long long>(p.totalGlobalMem));
+        }
+        return count == 0 ? 2 : 0;
+    }
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <sample.bin> [out_parity.json]\n", argv[0]);
         return 2;
@@ -349,6 +362,25 @@ int main(int argc, char** argv) {
         for (int rep = 0; rep < 64; ++rep)
             CK(hipMemcpyAsync(d_exp_blobs.back(), pinned, cold.len, hipMemcpyHostToDevice, nullptr));
         CK(hipEventRecord(stop));
+        // The sysfs query is outside the chain of timed copies, while the GPU drains the queue.
+        if (!device.integrated) {
+            char bus[32]{}, path[160]{}, speed[64]{}, width[16]{};
+            CK(hipDeviceGetPCIBusId(bus, sizeof(bus), 0));
+            for (char* ptr = bus; *ptr; ++ptr)
+                if (*ptr >= 'A' && *ptr <= 'F') *ptr += 'a' - 'A';
+            auto read_link = [&](const char* name, char* dst, int length) {
+                std::snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/%s", bus, name);
+                FILE* attr = std::fopen(path, "r");
+                if (!attr) return false;
+                const bool ok = std::fgets(dst, length, attr) != nullptr;
+                std::fclose(attr);
+                dst[std::strcspn(dst, "\r\n")] = 0;
+                return ok;
+            };
+            if (read_link("current_link_speed", speed, sizeof(speed)) &&
+                read_link("current_link_width", width, sizeof(width)))
+                std::printf("PCIe at copy submission: %s x%s\n", speed, width);
+        }
         CK(hipEventSynchronize(stop));
         CK(hipEventElapsedTime(&transfer_ms, start, stop));
         if (!(transfer_ms > 0) || !std::isfinite(transfer_ms)) return 1;

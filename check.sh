@@ -23,7 +23,7 @@ hipcc -std=c++20 -O2 -x hip "${archs[@]}" -DSTRATA_USE_HIP=1 -DNOMINMAX \
     -Ihip_compat -include hip_compat/cuda_runtime.h -Isrc -ffp-contract=fast \
     -ffile-prefix-map="$PWD"=. -g0 src/parity_fitq2.cu -o build/fitq2-test
 python3 fixture.py build/fixture.bin
-build/fitq2-test build/fixture.bin "$run/result.json" | tee "$run/summary.txt"
+python3 select_gpu.py build/fitq2-test build/fixture.bin "$run/result.json" 2>&1 | tee "$run/summary.txt"
 python3 - "$run/result.json" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
