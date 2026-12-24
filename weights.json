@@ -1,0 +1,44 @@
+{
+  "1.9bpw/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw.strata": {
+    "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-STRATA",
+    "revision": "dd925ecccda5666750ea0736936abeaaabb4750d",
+    "file": "Mistral5-Nemochonk-Nano-FITQ2-1.9bpw.strata",
+    "size": 26309402624,
+    "sha256": "fe38ab2389ec689bd13c676d784db2e777ce7516032b863af14a39c76d47926f"
+  },
+  "1.9bpw/s125.strata": {
+    "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-STRATA",
+    "revision": "dd925ecccda5666750ea0736936abeaaabb4750d",
+    "file": "s125.strata",
+    "size": 882741248,
+    "sha256": "3b307897943b386ec759bdb42173e443d60fc9a0dc2a27c47c4a90370fb9c945"
+  },
+  "3.15bpw/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw.strata": {
+    "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-STRATA",
+    "revision": "b8f9b0cac87a5b79584a17c15909a656229e8203",
+    "file": "Mistral5-Nemochonk-Nano-FITQ2-3.15bpw.strata",
+    "size": 40973213696,
+    "sha256": "848fc889b4f04c318b55c8229038d6048b3f409b3378a08f7a4964e6c55f5917"
+  },
+  "3.15bpw/s125.strata": {
+    "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-STRATA",
+    "revision": "b8f9b0cac87a5b79584a17c15909a656229e8203",
+    "file": "s125.strata",
+    "size": 1386057728,
+    "sha256": "0503739bb8754c82a8fc41e923312d8b8e4f283644a03acc8faaf300d7e42805"
+  },
+  "tokenizer.json": {
+    "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-loaf",
+    "revision": "63070f0d16c999206550d110379db2adb50f895e",
+    "file": "tokenizer.json",
+    "size": 22176222,
+    "sha256": "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"
+  },
+  "adapter_model.safetensors": {
+    "repo": "chleba/breadchonk-nano-95b-lora",
+    "revision": "65b79484bf5e30dfce7974b56f739c64711433ff",
+    "file": "adapter_model.safetensors",
+    "size": 72898512,
+    "sha256": "cb2fe7ca44774b4aba71d10d1e644e0b36163ff73033d86bd5ef6c3808ca6a7c"
+  }
+}

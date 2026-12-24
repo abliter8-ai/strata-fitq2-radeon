@@ -36,6 +36,35 @@ For an external GPU, check the selected device, the pinned host copy rate and th
 
 **What to send back** — the two small files under the printed `results/run.*/` directory, `result.json` and `summary.txt`. If compilation fails, send the first error and your ROCm version. Nothing gets uploaded automatically.
 
+### Stage the real weights
+
+```bash
+python3 stage.py --breadchonk
+```
+
+[The downloader](stage.py) resumes interrupted transfers and checks every SHA-256 against [pinned revisions](weights.json). It needs Python 3, curl, internet access and about 65 GiB for both full downloads. No login is required. Omit `--breadchonk` to skip the optional adapter. Use `--tier 1.90` or `--tier 3.15` for one pack. Keep each s125 head with its matching pack. [AGENTS.md](AGENTS.md) gives a testing agent the comparison procedure.
+
+**Preview status.** The 1.90 source scored 30/40 on the knowledge section of a separate evaluation with retrieval enabled, below the 32/40 goal. Neither tier has a confirmed desktop Radeon score here. Source fidelity, model behavior and execution speed are separate checks.
+
+### How 38.16 GiB fits on a 24 GB GPU
+
+NemoChonk Nano has about 95 billion parameters and uses about 7 billion per token. In each of 28 mixture-of-experts layers the router picks **10 of 512 experts**. The choice changes with the token. The engine can keep the common computation and frequently selected experts on the GPU, store the remaining experts in system RAM and transfer the ones needed for each step.
+
+| Strata pack | Main file | Routed experts | Other tensors | Optional s125 |
+|---|---:|---:|---:|---:|
+| [1.90 bpw](https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-STRATA) | 24.50 GiB | 19.37 GiB | 5.14 GiB | 0.82 GiB |
+| [3.15 bpw](https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-STRATA) | 38.16 GiB | 32.65 GiB | 5.51 GiB | 1.29 GiB |
+
+The main files include a 1.50 GiB embedding table, which stays in host memory, and about 1.19 GiB of vision and projector weights, which this text test leaves unused. The runtime also needs VRAM for context, scratch space and expert scales. At 24 GB, a **16 GiB hot expert region** leaves room for that work. On the recorded workload it covers 78.43% of expert selections at 3.15 and 97.59% at 1.90. A 64 GB host may have enough free memory to pin a complete copy of the expert slabs. Check the reported allocation and actual disk reads.
+
+The 7900 XTX can read local VRAM much faster than the dock can move new data from RAM. An OCuLink cache miss can therefore dominate a decode step. The larger pack gives better source fidelity. The smaller pack puts more of the actively used weights on the card. Test both with the same prompts.
+
+### What BreadChonk changes
+
+[BreadChonk v3](https://huggingface.co/chleba/breadchonk-nano-95b-lora) is a small, optional adjustment to NemoChonk's attention and shared experts. It is worth trying if the base model spends a lot of tokens thinking, runs out of space before finishing, or struggles with coding and tool use. The author reports an average of **975 output tokens instead of 1,446** on a 2,396-task evaluation, with 30 additional solves. Those are the author's results on the merged model. This Radeon comparison tests whether the benefit survives quantization.
+
+The adapter is about 70 MiB and affects 88 projections. It leaves the original files unchanged. Compare time to a correct, complete answer, output length and quality. A shorter answer can finish sooner even at the same decode rate. The runtime adapter and the separately premerged `-loaf` checkpoints can produce different answers because the order of quantization and adaptation differs. Never apply the adapter twice.
+
 <a name="overview"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/overview-intro.png" alt="Overview" height="58">
 
