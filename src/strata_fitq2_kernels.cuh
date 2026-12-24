@@ -1,5 +1,4 @@
-// Self-contained FITQ 2.0 SWAR + SM80+ u8*s8->s32 IMMA kernels for Strata (.strata)
-// Targets: sm_86 (RTX 3090), sm_100 (B200), sm_120 (RTX 5080/5090), sm_121 (DGX Spark), plus host C++20 reference/emulator.
+// Strata FITQ2 packed weights: native wave32 dot products and RDNA3 matrix operations.
 // Zero shared-memory codebook LUTs; uses fitq2::decode_row_by_id + 4-lane subwarp 4x4 register transpose + m16n8k32.s32.u8.s8.s32.
 #pragma once
 
@@ -506,6 +505,72 @@ static __global__ void __launch_bounds__(128) k_fitq2_linear_imma(
     const int nt0 = (n_blk << 3) + (warp << 1);
     const int nt1 = nt0 + 1;
 
+#if defined(__gfx1100__) || defined(__gfx1151__)
+    // A wave forms 16 token rows by putting the eight activation residuals
+    // after the eight primary rows. Each packed weight tile is decoded once.
+    using W4 = int __attribute__((ext_vector_type(4)));
+    using W8 = int __attribute__((ext_vector_type(8)));
+    const int row = lane & 15, odd = lane >> 4;
+    const int xm = m0 + (row & 7);
+    float acc[2][4] = {};
+    for (int kb = kb0; kb < kb1; ++kb) {
+        W8 sums[2] = {};
+        #pragma unroll 2
+        for (int j = 0; j < 8; ++j) {
+            W4 a{};
+            if (xm < M) {
+                const auto* xp = xq + 2 * (size_t(xm) * K + (kb << 7)) + (row >> 3) * 128 + j * 16;
+                a = *reinterpret_cast<const W4*>(xp);
+            }
+            #pragma unroll
+            for (int nn = 0; nn < 2; ++nn) {
+                uint32_t values[4];
+                const auto* wp = trellis + (size_t(kb * 8 + j) * nt_total + nt0 + nn) * W_words;
+                fitq2::decode_row_by_id(code_id, wp, row, values);
+                W4 b{int(values[0]), int(values[1]), int(values[2]), int(values[3])};
+                sums[nn] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, false, b, sums[nn], false);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m = m0 + odd + 2 * i;
+            if (m < M) {
+                const float dx = dx_arr[m * nb_k + kb];
+                const float cs = centre * float(xsum_arr[m * nb_k + kb]);
+                #pragma unroll
+                for (int nn = 0; nn < 2; ++nn)
+                    acc[nn][i] += (float(128 * sums[nn][i] + sums[nn][i + 4]) - cs) * dx;
+            }
+        }
+    }
+    #pragma unroll
+    for (int nn = 0; nn < 2; ++nn) {
+        const int col = ((nt0 + nn) << 4) + row;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int local_m = odd + 2 * i;
+            if constexpr (FusedSk1) sm_epi[local_m][col & 127] = acc[nn][i] * (unit * srow[col]);
+            else if (m0 + local_m < M) part_out[(size_t(ks) * M + m0 + local_m) * N + col] = acc[nn][i];
+        }
+    }
+    if constexpr (FusedSk1) {
+        __syncthreads();
+        for (int r = warp; r < 8; r += 4) {
+            if (m0 + r < M) {
+                fwht128_warp(sm_epi[r], lane);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int c = lane * 4 + i;
+                    const int col = (n_blk << 7) + c;
+                    const float v = sm_epi[r][c] * (FITQ2_HAD_SCALE * __half2float(svh[col]));
+                    if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
+                        y_out[size_t(m0 + r) * ldy + col] = __float2bfloat16(v);
+                    else y_out[size_t(m0 + r) * ldy + col] = v;
+                }
+            }
+        }
+    }
+#else
     float facc0[4] = {0.f, 0.f, 0.f, 0.f};
     float facc1[4] = {0.f, 0.f, 0.f, 0.f};
 
@@ -626,6 +691,7 @@ static __global__ void __launch_bounds__(128) k_fitq2_linear_imma(
             }
         }
     }
+#endif
 }
 
 template <typename OutT>
@@ -668,13 +734,81 @@ static __global__ void k_fitq2_linear_sk_epilogue(
     }
 }
 
+#if defined(__HIPCC__)
+static constexpr int kMoeRows = 64;
+
+// The HIP path assigns two lanes to one output. Each lane decodes four
+// neighbouring tiles of the 128-element block, with no CUDA MMA emulation.
+template<int Code>
+__device__ __forceinline__ void fitq2_wave_mv(
+    const uint32_t* __restrict__ trellis, const int8_t* __restrict__ xq,
+    const float* __restrict__ dx, const int32_t* __restrict__ xs,
+    float* __restrict__ part, int N, int K, int sk, int runtime_code) {
+    const int code = Code ? Code : runtime_code;
+    const auto info = fitq2::kCodeTable[fitq2::code_index_from_id(code)];
+    const int kb_per = ((K >> 7) + sk - 1) / sk;
+    const int kb0 = blockIdx.z * kb_per;
+    const int kb1 = min(kb0 + kb_per, K >> 7);
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kMoeRows + (threadIdx.x >> 5) * 16 + (lane & 15);
+    const int slice = lane >> 4;
+    const int tile_n = row >> 4;
+    const int tiles_n = N >> 4;
+    float acc = 0;
+    float centre = float(info.centre_x2) * 0.5f;
+#if defined(__gfx1030__)
+    centre -= 128.f;
+#endif
+    for (int kb = kb0; kb < kb1; ++kb) {
+        int hi = 0, lo = 0;
+        #pragma unroll 2
+        for (int j = 0; j < 4; ++j) {
+            const int kt = (kb << 3) + slice * 4 + j;
+            const auto* tile = trellis + (size_t(kt) * tiles_n + tile_n) * info.words_u32;
+            const auto* xp = reinterpret_cast<const uint32_t*>(xq + kb * 256 + slice * 64 + j * 16);
+            uint32_t a[4];
+            fitq2::decode_row_by_id(code, tile, row & 15, a);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#if defined(__gfx1030__)
+                hi = __builtin_amdgcn_sdot4(a[i] ^ 0x80808080u, xp[i], hi, false);
+                lo = __builtin_amdgcn_sdot4(a[i] ^ 0x80808080u, xp[i+32], lo, false);
+#elif defined(__HIP_DEVICE_COMPILE__)
+                hi = __builtin_amdgcn_sudot4(false, a[i], true, xp[i], hi, false);
+                lo = __builtin_amdgcn_sudot4(false, a[i], true, xp[i+32], lo, false);
+#endif
+            }
+        }
+        int dot = hi * 128 + lo;
+        dot += __shfl_xor_sync(0xffffffffu, dot, 16);
+        acc += (float(dot) - centre * float(xs[kb])) * dx[kb];
+    }
+    if (!slice) part[row] = acc;
+}
+
+template<int Code>
+static __global__ void k_fitq2_wave_mv(
+    const uint32_t* trellis, const int8_t* xq, const float* dx, const int32_t* xs,
+    float* part, int M, int N, int K, int sk, int code) {
+    const int m = blockIdx.y;
+    fitq2_wave_mv<Code>(trellis, xq + 2 * size_t(m) * K, dx + m * (K >> 7), xs + m * (K >> 7),
+        part + (size_t(blockIdx.z) * M + m) * N, N, K, sk, code);
+}
+#else
+static constexpr int kMoeRows = 128;
+#endif
+
 // Required workspace bytes for fitq2_gemm_* at batch M, input K, output N, split sk:
 static inline size_t fitq2_gemm_scratch_bytes(int M, int N, int K, int sk) {
     const int nb_k = K >> 7;
     const size_t xq_b = (2 * size_t(M) * K + 255u) & ~size_t(255u);
     const size_t dx_b = (size_t(M) * nb_k * sizeof(float) + 255u) & ~size_t(255u);
     const size_t xs_b = (size_t(M) * nb_k * sizeof(int32_t) + 255u) & ~size_t(255u);
-    const size_t pt_b = (sk > 1) ? ((size_t(sk) * M * N * sizeof(float) + 255u) & ~size_t(255u)) : 0u;
+    const size_t pt_b = (sk > 1
+#if defined(__HIPCC__)
+        || M == 1
+#endif
+    ) ? ((size_t(sk) * M * N * sizeof(float) + 255u) & ~size_t(255u)) : 0u;
     return xq_b + dx_b + xs_b + pt_b;
 }
 
@@ -720,6 +854,26 @@ static inline cudaError_t fitq2_gemm_impl(
     const float unit = fitq2::bits_to_f32(info.unit_bits);
     const dim3 grid_m(N >> 7, (M + 7) >> 3, sk);
 
+#if defined(__HIPCC__)
+    if (M == 1) {
+        const dim3 mv_grid(N / kMoeRows, M, sk);
+        auto launch = [&]<int Code>() {
+            k_fitq2_wave_mv<Code><<<mv_grid, 128, 0, s>>>(d_trel, d_xq, d_dx, d_xs, d_part, M, N, K, sk, code_id);
+        };
+        switch (code_id) {
+            case fitq2::CODE_FQ4: launch.template operator()<fitq2::CODE_FQ4>(); break;
+            case fitq2::CODE_FQ4P5: launch.template operator()<fitq2::CODE_FQ4P5>(); break;
+            case fitq2::CODE_FQ5: launch.template operator()<fitq2::CODE_FQ5>(); break;
+            case fitq2::CODE_FQ5P5: launch.template operator()<fitq2::CODE_FQ5P5>(); break;
+            case fitq2::CODE_FQ6: launch.template operator()<fitq2::CODE_FQ6>(); break;
+            case fitq2::CODE_PLAIN8: launch.template operator()<fitq2::CODE_PLAIN8>(); break;
+            default: launch.template operator()<0>(); break;
+        }
+        k_fitq2_linear_sk_epilogue<OutT><<<dim3(N >> 7, M), 32, 0, s>>>(
+            d_part, d_svh, d_srow, d_y, M, N, out_stride, unit, sk);
+        return cudaGetLastError();
+    }
+#endif
     if (sk == 1) {
         k_fitq2_linear_imma<OutT, true><<<grid_m, 128, 0, s>>>(
             d_trel, d_svh, d_srow, d_xq, d_dx, d_xs, nullptr, d_y,
@@ -834,6 +988,23 @@ static __global__ void __launch_bounds__(128) k_fitq2_moe_imma_1pair(
     const int code_id = IsW2 ? meta->code_id2[e] : meta->code_id1[e];
     const int code_idx = fitq2::code_index_from_id(code_id);
     if (code_idx < 0) return;
+#if defined(__HIPCC__)
+    const int offset = s * (K >> 7);
+    auto run = [&]<int Code>() {
+        fitq2_wave_mv<Code>(reinterpret_cast<const uint32_t*>(w_base), xq + 2 * size_t(s) * K,
+            dx_arr + offset, xsum_arr + offset, part_out + (size_t(s) * sk + ks) * N, N, K, sk, code_id);
+    };
+    switch (code_id) {
+        case fitq2::CODE_FQ1P5: run.template operator()<fitq2::CODE_FQ1P5>(); break;
+        case fitq2::CODE_FQ1P75: run.template operator()<fitq2::CODE_FQ1P75>(); break;
+        case fitq2::CODE_FQ2: run.template operator()<fitq2::CODE_FQ2>(); break;
+        case fitq2::CODE_FQ2P5: run.template operator()<fitq2::CODE_FQ2P5>(); break;
+        case fitq2::CODE_FQ3: run.template operator()<fitq2::CODE_FQ3>(); break;
+        case fitq2::CODE_FQ3P5: run.template operator()<fitq2::CODE_FQ3P5>(); break;
+        case fitq2::CODE_FQ4: run.template operator()<fitq2::CODE_FQ4>(); break;
+        default: run.template operator()<0>(); break;
+    }
+#else
     const auto info = fitq2::kCodeTable[code_idx];
     const uint32_t W_words = info.words_u32;
     const float centre = 0.5f * float(info.centre_x2);
@@ -908,6 +1079,7 @@ static __global__ void __launch_bounds__(128) k_fitq2_moe_imma_1pair(
         dst[(nt1 << 4) + g]     = facc1_lo;
         dst[(nt1 << 4) + g + 8] = facc1_hi;
     }
+#endif
 }
 
 // Fused w1 epilogue (unit1 * srow1 -> fwht128 -> * svh1) + clamped_relu2(16) + w2 prep (* suh2 -> fwht128 -> int8 quantize)
@@ -1127,14 +1299,14 @@ static inline cudaError_t fitq2_grouped_run(
     k_fitq2_moe_prep_w1<<<dim3(K1 >> 7, n_run), 32, 0, s>>>(
         d_x, d_ids, d_sub_pairs, d_meta, d_suh1, d_xq1, d_dx1, d_xs1, topk, K1);
 
-    k_fitq2_moe_imma_1pair<false><<<dim3(N1 >> 7, n_run, sk1), 128, 0, s>>>(
+    k_fitq2_moe_imma_1pair<false><<<dim3(N1 / kMoeRows, n_run, sk1), 128, 0, s>>>(
         d_ids, d_sub_pairs, d_meta, d_xq1, d_dx1, d_xs1, d_part1, N1, K1, sk1);
 
     k_fitq2_moe_mid_act<<<dim3(N1 >> 7, n_run), 32, 0, s>>>(
         d_ids, d_sub_pairs, d_meta, d_part1, d_svh1, d_srow1, d_suh2,
         d_xq2, d_dx2, d_xs2, N1, sk1, relu2_cap);
 
-    k_fitq2_moe_imma_1pair<true><<<dim3(K1 >> 7, n_run, sk2), 128, 0, s>>>(
+    k_fitq2_moe_imma_1pair<true><<<dim3(K1 / kMoeRows, n_run, sk2), 128, 0, s>>>(
         d_ids, d_sub_pairs, d_meta, d_xq2, d_dx2, d_xs2, d_part2, K1, N1, sk2);
 
     k_fitq2_moe_w2_epilogue<<<dim3(K1 >> 7, n_run), 32, 0, s>>>(

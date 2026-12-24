@@ -445,14 +445,14 @@ int main(int argc, char** argv) {
                     lora_n, lora_k, m_lora.cosine, m_lora.rel_l2, ok ? "PASS" : "FAIL");
     }
 
-    // Parts 5 & 6: Direct FITQ 2.0 QLin GEMM f32 (M=3, sk=4 decode) and bf16 (M=19, sk=1 prefill)
+    // Parts 5 & 6: Direct FITQ 2.0 QLin GEMM f32 (M=1 and M=3, sk=4 decode) and bf16 (M=19, sk=1 prefill)
     uint8_t* d_dq = nullptr;
     CK(cudaMalloc(&d_dq, h_dq.size()));
     CK(cudaMemcpy(d_dq, h_dq.data(), h_dq.size(), cudaMemcpyHostToDevice));
 
     Metric m_gemm_f32{}, m_gemm_bf16{};
-    {
-        const int M5 = 3, sk5 = 4;
+    for (const int M5 : {1, 3}) {
+        const int sk5 = 4;
         std::vector<__nv_bfloat16> x5(size_t(M5) * dq_k);
         for (size_t i = 0; i < x5.size(); ++i) x5[i] = __float2bfloat16(0.6f * std::cos(0.071f * float(i)));
         __nv_bfloat16* dx5 = nullptr; float* dy5 = nullptr; uint8_t* dsc5 = nullptr;

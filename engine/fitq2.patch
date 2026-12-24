@@ -1,0 +1,1699 @@
+diff --git a/engine/src/nemochonk/hip/CMakeLists.txt b/engine/src/nemochonk/hip/CMakeLists.txt
+index b94c4f8..22b1d7c 100644
+--- a/engine/src/nemochonk/hip/CMakeLists.txt
++++ b/engine/src/nemochonk/hip/CMakeLists.txt
+@@ -98,7 +98,7 @@ add_library(ncx_zstd STATIC
+   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
+ target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
+ target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+-set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu)
++set(_ncx_cu ${_nc_dir}/ncx/ip609/routed_fitq2.cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu)
+ set_source_files_properties(${_ncx_cu} PROPERTIES LANGUAGE HIP)
+ set(_ncx_vis ${_nc_dir}/ncx/ncx_vision.cu)
+ set_source_files_properties(${_ncx_vis} PROPERTIES LANGUAGE HIP)
+diff --git a/engine/src/nemochonk/ncx/ip609/breadchonk.cuh b/engine/src/nemochonk/ncx/ip609/breadchonk.cuh
+new file mode 100644
+index 0000000..cc909da
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ip609/breadchonk.cuh
+@@ -0,0 +1,89 @@
++#pragma once
++
++// The adapter targets 32 attention and 56 shared-expert projections. Keep the
++// existing packed weights and their independent rank-three residual intact.
++struct BreadPair {
++    const float* a = nullptr;
++    const float* b = nullptr;
++    float* tmp = nullptr;
++};
++
++__global__ void bread_down(const float* a, const bf16* x, float* tmp, int k) {
++    const int row = blockIdx.x, r = blockIdx.y * 4 + threadIdx.x / 32;
++    const int lane = threadIdx.x & 31;
++    float sum = 0.f;
++    for (int i = lane; i < k; i += 32)
++        sum += a[r * k + i] * __bfloat162float(x[size_t(row) * k + i]);
++    for (int step = 16; step; step >>= 1)
++        sum += __shfl_xor_sync(0xffffffffu, sum, step);
++    if (!lane) tmp[row * 32 + r] = sum;
++}
++
++__global__ void bread_up(const float* b, const float* tmp, bf16* y, int n) {
++    const int row = blockIdx.y, col = blockIdx.x * 128 + threadIdx.x;
++    if (col >= n) return;
++    float sum = 0.f;
++    #pragma unroll
++    for (int r = 0; r < 32; ++r) sum += b[col * 32 + r] * tmp[row * 32 + r];
++    const size_t idx = size_t(row) * n + col;
++    // Rank-stabilized LoRA uses alpha / sqrt(rank).
++    y[idx] = __float2bfloat16(__bfloat162float(y[idx]) + (64.f / sqrtf(32.f)) * sum);
++}
++
++static void apply_bread(const BreadPair& p, const bf16* x, bf16* y, int m, int n, int k, cudaStream_t st) {
++    if (!p.a) return;
++    for (int i = 0; i < m; i += 256) {
++        const int rows = std::min(256, m - i);
++        bread_down<<<dim3(rows, 8), 128, 0, st>>>(p.a, x + size_t(i) * k, p.tmp, k);
++        bread_up<<<dim3((n + 127) / 128, rows), 128, 0, st>>>(p.b, p.tmp, y + size_t(i) * n, n);
++    }
++}
++
++struct BreadWeights {
++    strata::image::StFile header;
++    float* weights = nullptr;
++    float* scratch = nullptr;
++    int pairs = 0;
++
++    static void fail(const std::string& reason) {
++        std::fprintf(stderr, "BreadChonk adapter error: %s\n", reason.c_str());
++        std::exit(3);
++    }
++    void load(const std::string& path, size_t& total) {
++        std::string err = strata::image::st_read_header(path, header);
++        if (!err.empty() || header.tensors.size() != 176) fail("expected 176 tensors");
++        for (const auto& entry : header.tensors) {
++            const auto& t = entry.second;
++            if (t.dtype != "F32" || t.begin > t.end || t.end > 72898512 || t.begin % 4) fail(entry.first);
++        }
++        std::vector<unsigned char> data;
++        err = strata::image::st_read_all(path, header, data);
++        if (!err.empty()) fail(err);
++        CK(cudaMalloc(&weights, data.size()));
++        CK(cudaMemcpy(weights, data.data(), data.size(), cudaMemcpyHostToDevice));
++        CK(cudaMalloc(&scratch, 88 * 256 * 32 * sizeof(float)));
++        total += data.size() + 88 * 256 * 32 * sizeof(float);
++    }
++
++    BreadPair pair(int layer, const char* projection, int n, int k) {
++        // PEFT identifies the mixer's position in the interleaved model pattern.
++        static constexpr int positions[40] = {
++            -1,-1,-1,5,7,9,-1,12,14,16,18,-1,21,23,25,27,-1,30,32,34,
++            36,-1,39,41,43,45,-1,48,50,52,54,-1,57,59,61,-1,64,66,-1,-1
++        };
++        if (layer < 0 || layer >= 40 || positions[layer] < 0 || pairs >= 88) fail("unexpected layer");
++        const std::string stem = "base_model.model.layers." + std::to_string(positions[layer]) + "." + projection;
++        auto get = [&](const std::string& suffix, int rows, int cols) {
++            auto it = header.tensors.find(stem + suffix);
++            if (it == header.tensors.end()) fail(stem + suffix);
++            const auto& t = it->second;
++            if (t.shape != std::vector<int64_t>{rows, cols} || t.end - t.begin != size_t(rows) * cols * 4)
++                fail(stem + " shape mismatch");
++            const auto* ptr = weights + t.begin / 4;
++            header.tensors.erase(it);
++            return ptr;
++        };
++        return {get(".lora_A.weight", 32, k), get(".lora_B.weight", n, 32),
++                scratch + size_t(pairs++) * 256 * 32};
++    }
++};
+diff --git a/engine/src/nemochonk/ncx/ip609/fitq2_only.hpp b/engine/src/nemochonk/ncx/ip609/fitq2_only.hpp
+new file mode 100644
+index 0000000..103d046
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ip609/fitq2_only.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include <cstdio>
++#include <cstdlib>
++
++// Legacy EXL3 uses CUDA-specific kernels. Reject it instead of routing to a different format.
++[[noreturn]] inline void unsupported_exl3() {
++    std::fputs("EXL3 requires the CUDA backend. Select a FITQ2 pack.\n", stderr);
++    std::exit(3);
++}
++#define exl3_init(...) unsupported_exl3()
++#define exl3_bind(...) unsupported_exl3()
++#define exl3_preload_pool_scales(...) unsupported_exl3()
++#define exl3_route(...) unsupported_exl3()
++#define exl3_expert_pairs(...) unsupported_exl3()
++#define exl3_linear(...) unsupported_exl3()
++#define exl3_gemm_bf16(...) unsupported_exl3()
++#define exl3_gemm_f32(...) unsupported_exl3()
++
++inline __nv_bfloat16* exl3_tail_scratch() {
++    static __nv_bfloat16* scratch = nullptr;
++    if (!scratch && cudaMalloc(&scratch, 256u * 128u * sizeof(*scratch)) != cudaSuccess) std::exit(2);
++    return scratch;
++}
+diff --git a/engine/src/nemochonk/ncx/ip609/routed_fitq2.cu b/engine/src/nemochonk/ncx/ip609/routed_fitq2.cu
+new file mode 100644
+index 0000000..d464cb0
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ip609/routed_fitq2.cu
+@@ -0,0 +1,331 @@
++// Strata FITQ 2.0 HIP routed experts (codes 64..79) & compressed QLin GEMM.
++#include "routed_fitq2.hpp"
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++constexpr int E = 512, L = 768, I = 4096, CHUNK = 256;
++constexpr int LIN_M = 256, LIN_K_MAX = 12288, LIN_N_SK_MAX = 16384;
++
++struct LayerState {
++    strata_fitq2::Fitq2ExpertMeta* d_meta = nullptr;
++    __half *suh1 = nullptr, *svh1 = nullptr, *suh2 = nullptr, *svh2 = nullptr;
++    float *srow1 = nullptr, *srow2 = nullptr;
++};
++
++std::unordered_map<const ncx::ExpDesc*, LayerState> bound_tables;
++std::vector<LayerState> pool_slots;
++
++uint8_t* g_moe_scr = nullptr;
++size_t g_moe_scr_cap = 0;
++uint8_t* g_lin_scr = nullptr;
++size_t g_lin_scr_cap = 0;
++__nv_bfloat16* g_route_y = nullptr;
++size_t g_route_y_cap = 0;
++uint8_t* g_dq_tmp = nullptr;
++size_t g_dq_tmp_cap = 0;
++
++void ck(cudaError_t err) {
++    if (err != cudaSuccess) {
++        std::fprintf(stderr, "FITQ2 CUDA: %s\n", cudaGetErrorString(err));
++        std::exit(2);
++    }
++}
++
++template <typename T>
++T* dev_alloc(size_t n) {
++    T* p = nullptr;
++    ck(cudaMalloc(&p, sizeof(T) * n));
++    return p;
++}
++
++void ensure_lin_scr(size_t need) {
++    if (need <= g_lin_scr_cap) return;
++    if (g_lin_scr) cudaFree(g_lin_scr);
++    ck(cudaMalloc(&g_lin_scr, need));
++    g_lin_scr_cap = need;
++}
++
++__global__ void k_bind_full(const ncx::ExpDesc* tab, LayerState s) {
++    const int e = blockIdx.x;
++    if (e >= E) return;
++    const auto& d = tab[e];
++    const int idx1 = strata_fitq2::slab_code_idx(d.c1);
++    const int idx2 = strata_fitq2::slab_code_idx(d.c2);
++    if (!d.base || idx1 < 0 || idx2 < 0) {
++        if (threadIdx.x == 0) { s.d_meta->w1[e] = nullptr; s.d_meta->w2[e] = nullptr; }
++        return;
++    }
++    const uint8_t* w1 = d.base;
++    const uint8_t* w2 = d.base + d.w2off;
++    if (threadIdx.x == 0) {
++        s.d_meta->w1[e] = w1;
++        s.d_meta->w2[e] = w2;
++        s.d_meta->code_id1[e] = fitq2::kCodeTable[idx1].code_id;
++        s.d_meta->code_id2[e] = fitq2::kCodeTable[idx2].code_id;
++    }
++    const size_t tb1 = strata_fitq2::trellis_bytes_from_idx(idx1, size_t(I), size_t(L));
++    const size_t tb2 = strata_fitq2::trellis_bytes_from_idx(idx2, size_t(L), size_t(I));
++    const __half* h1_u = reinterpret_cast<const __half*>(w1 + tb1);
++    const __half* h1_v = reinterpret_cast<const __half*>(w1 + tb1 + 2u * L);
++    const float* r1 = reinterpret_cast<const float*>(w1 + tb1 + 2u * (L + I));
++    const __half* h2_u = reinterpret_cast<const __half*>(w2 + tb2);
++    const __half* h2_v = reinterpret_cast<const __half*>(w2 + tb2 + 2u * I);
++    const float* r2 = reinterpret_cast<const float*>(w2 + tb2 + 2u * (I + L));
++    for (int j = threadIdx.x; j < L; j += blockDim.x) {
++        s.suh1[size_t(e) * L + j] = h1_u[j];
++        s.svh2[size_t(e) * L + j] = h2_v[j];
++        s.srow2[size_t(e) * L + j] = r2[j];
++    }
++    for (int j = threadIdx.x; j < I; j += blockDim.x) {
++        s.svh1[size_t(e) * I + j] = h1_v[j];
++        s.srow1[size_t(e) * I + j] = r1[j];
++        s.suh2[size_t(e) * I + j] = h2_u[j];
++    }
++}
++
++__global__ void k_refresh_pool_meta(const ncx::ExpDesc* tab, strata_fitq2::Fitq2ExpertMeta* meta) {
++    const int e = blockIdx.x * blockDim.x + threadIdx.x;
++    if (e >= E) return;
++    const auto& d = tab[e];
++    meta->w1[e] = d.base;
++    meta->w2[e] = d.base ? (d.base + d.w2off) : nullptr;
++    meta->code_id1[e] = strata_fitq2::slab_code_id(d.c1);
++    meta->code_id2[e] = strata_fitq2::slab_code_id(d.c2);
++}
++
++__global__ void k_scatter_pair_y(
++    const float* __restrict__ pair_y,
++    const int* __restrict__ sub_pairs,
++    float* __restrict__ y_out,
++    int n_run, int dim) {
++    const int col = blockIdx.x * blockDim.x + threadIdx.x;
++    const int s = blockIdx.y;
++    if (col >= dim || s >= n_run) return;
++    const int p = sub_pairs ? sub_pairs[s] : s;
++    y_out[size_t(p) * dim + col] = pair_y[size_t(s) * dim + col];
++}
++
++__global__ void k_rmsnorm_bf16(
++    const __nv_bfloat16* __restrict__ x,
++    const __nv_bfloat16* __restrict__ norm,
++    __nv_bfloat16* __restrict__ y,
++    int rows, int dim, float eps) {
++    const int r = blockIdx.x;
++    if (r >= rows) return;
++    __shared__ float ssum;
++    const __nv_bfloat16* xr = x + size_t(r) * dim;
++    __nv_bfloat16* yr = y + size_t(r) * dim;
++    float ss = 0.f;
++    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
++        const float v = __bfloat162float(xr[i]);
++        ss += v * v;
++    }
++    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
++    __shared__ float ws[8];
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    if (lane == 0) ws[warp] = ss;
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        float tot = 0.f;
++        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += ws[w];
++        ssum = rsqrtf(tot / float(dim) + eps);
++    }
++    __syncthreads();
++    const float inv = ssum;
++    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
++        const float n = norm ? __bfloat162float(norm[i]) : 1.0f;
++        yr[i] = __float2bfloat16(__bfloat162float(xr[i]) * inv * n);
++    }
++}
++
++LayerState alloc_layer_state() {
++    LayerState s;
++    s.d_meta = dev_alloc<strata_fitq2::Fitq2ExpertMeta>(1);
++    s.suh1 = dev_alloc<__half>(size_t(E) * L);
++    s.svh1 = dev_alloc<__half>(size_t(E) * I);
++    s.srow1 = dev_alloc<float>(size_t(E) * I);
++    s.suh2 = dev_alloc<__half>(size_t(E) * I);
++    s.svh2 = dev_alloc<__half>(size_t(E) * L);
++    s.srow2 = dev_alloc<float>(size_t(E) * L);
++    return s;
++}
++}  // namespace
++
++void fitq2_init(int /*tmax*/) {
++    if (g_moe_scr) return;
++    g_moe_scr_cap = strata_fitq2::fitq2_moe_scratch_bytes(CHUNK, L, I);
++    ck(cudaMalloc(&g_moe_scr, g_moe_scr_cap));
++    g_lin_scr_cap = strata_fitq2::fitq2_gemm_scratch_bytes(LIN_M, LIN_N_SK_MAX, LIN_K_MAX, 4);
++    ck(cudaMalloc(&g_lin_scr, g_lin_scr_cap));
++}
++
++void fitq2_bind(const ncx::ExpDesc* tab, int layers) {
++    fitq2_init(0);
++    for (int l = 0; l < layers; ++l, tab += E) {
++        LayerState s = alloc_layer_state();
++        k_bind_full<<<E, 256>>>(tab, s);
++        bound_tables.emplace(tab, s);
++    }
++    ck(cudaDeviceSynchronize());
++}
++
++void fitq2_preload_pool_scales(const ncx::Pack& pack) {
++    fitq2_init(0);
++    const int n_moe = int(pack.moe_ids.size());
++    pool_slots.resize(n_moe);
++    std::vector<__half> h_suh1(size_t(E) * L), h_svh1(size_t(E) * I), h_suh2(size_t(E) * I), h_svh2(size_t(E) * L);
++    std::vector<float> h_srow1(size_t(E) * I), h_srow2(size_t(E) * L);
++    strata_fitq2::Fitq2ExpertMeta h_meta{};
++    for (int sl = 0; sl < n_moe; ++sl) {
++        for (int e = 0; e < E; ++e) {
++            const auto& x = pack.experts[size_t(sl) * E + e];
++            const int idx1 = strata_fitq2::slab_code_idx(x.c1);
++            const int idx2 = strata_fitq2::slab_code_idx(x.c2);
++            const size_t tb1 = strata_fitq2::trellis_bytes_from_idx(idx1, size_t(I), size_t(L));
++            const size_t tb2 = strata_fitq2::trellis_bytes_from_idx(idx2, size_t(L), size_t(I));
++            h_meta.code_id1[e] = fitq2::kCodeTable[idx1].code_id;
++            h_meta.code_id2[e] = fitq2::kCodeTable[idx2].code_id;
++            if (!pack.pread_all(h_suh1.data() + size_t(e) * L, x.off + tb1, L * sizeof(__half)) ||
++                !pack.pread_all(h_svh1.data() + size_t(e) * I, x.off + tb1 + L * sizeof(__half), I * sizeof(__half)) ||
++                !pack.pread_all(h_srow1.data() + size_t(e) * I, x.off + tb1 + (L + I) * sizeof(__half), I * sizeof(float)) ||
++                !pack.pread_all(h_suh2.data() + size_t(e) * I, x.off + x.w2off + tb2, I * sizeof(__half)) ||
++                !pack.pread_all(h_svh2.data() + size_t(e) * L, x.off + x.w2off + tb2 + I * sizeof(__half), L * sizeof(__half)) ||
++                !pack.pread_all(h_srow2.data() + size_t(e) * L, x.off + x.w2off + tb2 + (I + L) * sizeof(__half), L * sizeof(float))) {
++                std::fprintf(stderr, "FITQ2: failed reading scales at layer %d expert %d\n", sl, e);
++                std::exit(2);
++            }
++        }
++        LayerState s = alloc_layer_state();
++        ck(cudaMemcpy(s.d_meta, &h_meta, sizeof(h_meta), cudaMemcpyHostToDevice));
++        ck(cudaMemcpy(s.suh1, h_suh1.data(), h_suh1.size() * sizeof(__half), cudaMemcpyHostToDevice));
++        ck(cudaMemcpy(s.svh1, h_svh1.data(), h_svh1.size() * sizeof(__half), cudaMemcpyHostToDevice));
++        ck(cudaMemcpy(s.srow1, h_srow1.data(), h_srow1.size() * sizeof(float), cudaMemcpyHostToDevice));
++        ck(cudaMemcpy(s.suh2, h_suh2.data(), h_suh2.size() * sizeof(__half), cudaMemcpyHostToDevice));
++        ck(cudaMemcpy(s.svh2, h_svh2.data(), h_svh2.size() * sizeof(__half), cudaMemcpyHostToDevice));
++        ck(cudaMemcpy(s.srow2, h_srow2.data(), h_srow2.size() * sizeof(float), cudaMemcpyHostToDevice));
++        pool_slots[sl] = s;
++    }
++    ck(cudaDeviceSynchronize());
++}
++
++void fitq2_expert_pairs(int moe_slot, const ncx::ExpDesc* tab, const int* d_ids,
++                        const int* d_pairs, int np, int rows_T, int topk,
++                        const __nv_bfloat16* latent, float* y_out, cudaStream_t st) {
++    if (np <= 0) return;
++    fitq2_init(0);
++    const LayerState& ls = (moe_slot >= 0 && moe_slot < int(pool_slots.size()))
++                               ? pool_slots[size_t(moe_slot)]
++                               : bound_tables.at(tab);
++    k_refresh_pool_meta<<<(E + 127) / 128, 128, 0, st>>>(tab, ls.d_meta);
++    auto al = [](size_t b) { return (b + 255u) & ~size_t(255u); };
++    // A contiguous chunk must start on a token boundary. Subsets already use global pair indices.
++    const int chunk = d_pairs ? CHUNK : (CHUNK / topk) * topk;
++    for (int first = 0; first < np; first += chunk) {
++        const int n_run = std::min(np - first, chunk);
++        const int* sub_pairs = d_pairs ? (d_pairs + first) : nullptr;
++        const int sk1 = 2, sk2 = 4;
++        uint8_t* cur = g_moe_scr;
++        int8_t* d_xq1 = reinterpret_cast<int8_t*>(cur); cur += al(2 * size_t(n_run) * L);
++        float* d_dx1 = reinterpret_cast<float*>(cur);   cur += al(size_t(n_run) * (L >> 7) * sizeof(float));
++        int32_t* d_xs1 = reinterpret_cast<int32_t*>(cur); cur += al(size_t(n_run) * (L >> 7) * sizeof(int32_t));
++        float* d_part1 = reinterpret_cast<float*>(cur); cur += al(size_t(n_run) * sk1 * I * sizeof(float));
++        int8_t* d_xq2 = reinterpret_cast<int8_t*>(cur); cur += al(2 * size_t(n_run) * I);
++        float* d_dx2 = reinterpret_cast<float*>(cur);   cur += al(size_t(n_run) * (I >> 7) * sizeof(float));
++        int32_t* d_xs2 = reinterpret_cast<int32_t*>(cur); cur += al(size_t(n_run) * (I >> 7) * sizeof(int32_t));
++        float* d_part2 = reinterpret_cast<float*>(cur); cur += al(size_t(n_run) * sk2 * L * sizeof(float));
++        float* d_pair_y = reinterpret_cast<float*>(cur);
++        const int32_t* base_ids = sub_pairs ? d_ids : (d_ids + first);
++        strata_fitq2::k_fitq2_moe_prep_w1<<<dim3(L >> 7, n_run), 32, 0, st>>>(
++            latent + (sub_pairs ? 0 : size_t(first / std::max(1, topk)) * L), base_ids, sub_pairs, ls.d_meta,
++            ls.suh1, d_xq1, d_dx1, d_xs1, topk, L);
++        strata_fitq2::k_fitq2_moe_imma_1pair<false><<<dim3(I / strata_fitq2::kMoeRows, n_run, sk1), 128, 0, st>>>(
++            base_ids, sub_pairs, ls.d_meta, d_xq1, d_dx1, d_xs1, d_part1, I, L, sk1);
++        strata_fitq2::k_fitq2_moe_mid_act<<<dim3(I >> 7, n_run), 32, 0, st>>>(
++            base_ids, sub_pairs, ls.d_meta, d_part1, ls.svh1, ls.srow1, ls.suh2,
++            d_xq2, d_dx2, d_xs2, I, sk1, 16.0f);
++        strata_fitq2::k_fitq2_moe_imma_1pair<true><<<dim3(L / strata_fitq2::kMoeRows, n_run, sk2), 128, 0, st>>>(
++            base_ids, sub_pairs, ls.d_meta, d_xq2, d_dx2, d_xs2, d_part2, L, I, sk2);
++        strata_fitq2::k_fitq2_moe_w2_epilogue<<<dim3(L >> 7, n_run), 32, 0, st>>>(
++            base_ids, sub_pairs, ls.d_meta, d_part2, ls.svh2, ls.srow2, d_pair_y, L, sk2);
++        k_scatter_pair_y<<<dim3((L + 255) / 256, n_run), 256, 0, st>>>(
++            d_pair_y, sub_pairs, sub_pairs ? y_out : (y_out + size_t(first) * L), n_run, L);
++    }
++    (void) rows_T;
++}
++
++void fitq2_route(const ncx::ExpDesc* tab, const int* ids, const float* weights,
++                 const __nv_bfloat16* latent, int rows, int topk, __nv_bfloat16* out,
++                 const __nv_bfloat16* norm, cudaStream_t st) {
++    if (rows <= 0) return;
++    fitq2_init(0);
++    const LayerState& ls = bound_tables.at(tab);
++    k_refresh_pool_meta<<<(E + 127) / 128, 128, 0, st>>>(tab, ls.d_meta);
++    const size_t need_r = size_t(rows) * L;
++    if (need_r > g_route_y_cap) {
++        if (g_route_y) cudaFree(g_route_y);
++        ck(cudaMalloc(&g_route_y, need_r * sizeof(__nv_bfloat16)));
++        g_route_y_cap = need_r;
++    }
++    const int p_chunk = std::max(1, CHUNK / std::max(1, topk));
++    for (int first = 0; first < rows; first += p_chunk) {
++        const int r = std::min(rows - first, p_chunk);
++        ck(strata_fitq2::fitq2_grouped_run(
++            latent + size_t(first) * L,
++            ids + size_t(first) * topk,
++            weights + size_t(first) * topk,
++            r, topk, ls.d_meta,
++            ls.suh1, ls.svh1, ls.srow1,
++            ls.suh2, ls.svh2, ls.srow2,
++            nullptr, 0,
++            g_route_y + size_t(first) * L,
++            g_moe_scr, st, L, I, 16.0f));
++    }
++    k_rmsnorm_bf16<<<rows, 256, 0, st>>>(g_route_y, norm, out, rows, L, 1e-5f);
++}
++
++void fitq2_dequant_linear(const uint8_t* h_raw, size_t nbytes, int N, int K,
++                          int code_id, __nv_bfloat16* out, cudaStream_t st) {
++    const size_t raw_al = (nbytes + 255u) & ~size_t(255u);
++    const size_t need = raw_al + size_t(N) * K * sizeof(float);
++    if (need > g_dq_tmp_cap) {
++        if (g_dq_tmp) cudaFree(g_dq_tmp);
++        ck(cudaMalloc(&g_dq_tmp, need));
++        g_dq_tmp_cap = need;
++    }
++    ck(strata_fitq2::fitq2_linear(h_raw, nbytes, N, K, code_id, out, g_dq_tmp, st));
++}
++
++void fitq2_gemm_bf16(const uint8_t* pack, int code_id, const __nv_bfloat16* x,
++                     __nv_bfloat16* y, int M, int N_sub, int K, int ldy, cudaStream_t st) {
++    if (M <= 0 || N_sub <= 0) return;
++    const int nb_k = K >> 7;
++    for (int m0 = 0; m0 < M; m0 += LIN_M) {
++        const int mc = std::min(M - m0, LIN_M);
++        int sk = 1;
++        if (mc <= 16 && N_sub <= LIN_N_SK_MAX && (N_sub >> 7) * ((mc + 7) >> 3) < 128) {
++            sk = (nb_k >= 4 && (nb_k % 4) == 0) ? 4 : ((nb_k >= 2 && (nb_k % 2) == 0) ? 2 : 1);
++        }
++        ensure_lin_scr(strata_fitq2::fitq2_gemm_scratch_bytes(mc, N_sub, K, sk));
++        ck(strata_fitq2::fitq2_gemm_bf16(pack, code_id, x + size_t(m0) * K, y + size_t(m0) * ldy, mc, N_sub, K, sk, g_lin_scr, st, ldy));
++    }
++}
++
++void fitq2_gemm_f32(const uint8_t* pack, int code_id, const __nv_bfloat16* x,
++                    float* y, int M, int N_sub, int K, int ldy, cudaStream_t st) {
++    if (M <= 0 || N_sub <= 0) return;
++    const int nb_k = K >> 7;
++    for (int m0 = 0; m0 < M; m0 += LIN_M) {
++        const int mc = std::min(M - m0, LIN_M);
++        int sk = 1;
++        if (mc <= 16 && N_sub <= LIN_N_SK_MAX && (N_sub >> 7) * ((mc + 7) >> 3) < 128) {
++            sk = (nb_k >= 4 && (nb_k % 4) == 0) ? 4 : ((nb_k >= 2 && (nb_k % 2) == 0) ? 2 : 1);
++        }
++        ensure_lin_scr(strata_fitq2::fitq2_gemm_scratch_bytes(mc, N_sub, K, sk));
++        ck(strata_fitq2::fitq2_gemm_f32(pack, code_id, x + size_t(m0) * K, y + size_t(m0) * ldy, mc, N_sub, K, sk, g_lin_scr, st, ldy));
++    }
++}
+diff --git a/engine/src/nemochonk/ncx/ip609/routed_fitq2.hpp b/engine/src/nemochonk/ncx/ip609/routed_fitq2.hpp
+new file mode 100644
+index 0000000..619c7ff
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ip609/routed_fitq2.hpp
+@@ -0,0 +1,21 @@
++#pragma once
++#include "../ncx_kernels.hpp"
++#include "../ncx_pack.hpp"
++#include "fitq2_swar.h"
++#include "strata_fitq2_kernels.cuh"
++
++void fitq2_init(int tmax);
++void fitq2_bind(const ncx::ExpDesc* table, int layers);
++void fitq2_preload_pool_scales(const ncx::Pack& pack);
++void fitq2_expert_pairs(int moe_slot, const ncx::ExpDesc* tab, const int* d_ids,
++                        const int* d_pairs, int np, int rows_T, int topk,
++                        const __nv_bfloat16* latent, float* y_out, cudaStream_t stream);
++void fitq2_route(const ncx::ExpDesc* tab, const int* ids, const float* weights,
++                 const __nv_bfloat16* latent, int rows, int topk, __nv_bfloat16* out,
++                 const __nv_bfloat16* norm, cudaStream_t stream);
++void fitq2_dequant_linear(const uint8_t* h_raw, size_t nbytes, int N, int K,
++                          int code_id, __nv_bfloat16* out, cudaStream_t stream);
++void fitq2_gemm_bf16(const uint8_t* pack, int code_id, const __nv_bfloat16* x,
++                     __nv_bfloat16* y, int M, int N_sub, int K, int ldy, cudaStream_t stream);
++void fitq2_gemm_f32(const uint8_t* pack, int code_id, const __nv_bfloat16* x,
++                    float* y, int M, int N_sub, int K, int ldy, cudaStream_t stream);
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+index b34820e..d3eb378 100644
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -17,8 +17,14 @@ static inline float bf2f(uint16_t b) {
+ bool Engine::load_dmtp(const std::string& path) {
+     Mtp& m = mtp;
+     std::string err;
+-    if (!m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
+-    if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
++    if (!m.pack.open(path, err)) { std::fprintf(stderr, "mtp open: %s\n", err.c_str()); return false; }
++    if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "mtp read: %s\n", err.c_str()); return false; }
++    const ncx::Json* exj = m.pack.manifest.get("ip586_exl3");
++    const ncx::Json* fqj = m.pack.manifest.get("ip609_fitq2");
++    const bool fq2 = fqj && fqj->b;
++    const bool exl3 = (exj && exj->b) || fq2;
++    if (exl3 != ip586 || (fq2 && !ip609) || (!fq2 && exl3 && (!m.pack.manifest.get("s125") || !m.pack.manifest.get("s125")->b)))
++        bad_exl3("mismatched MTP source");
+     double t0 = now_s();
+     P = &m.pack;
+     m.norm_e = up_bf16("mtp_norm_e.weight", 1, H);
+@@ -47,18 +53,18 @@ bool Engine::load_dmtp(const std::string& path) {
+     d.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &bytes_state);
+     l.ffn_norm = up_bf16(p + "ffn_norm.weight", 1, H);
+     l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
++    if (exl3) l.expert_norm = up_bf16(p + "routed_expert_norm.weight", 1, LAT);
+     l.gate = up_bf16(p + "gate.weight", NEXP, H);
+     l.router_bias = up_f32(p + "router_biases", NEXP);
+     l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
+     l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
+     l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
+     l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
+-    // adapter
+-    m.slot_pos = up_bf16("dmtp5.slot_pos_emb", 4, H);
+-    m.lora_A = up_bf16("dmtp5.lora_A", 4 * 64, 2 * H);
+-    m.lora_B = up_bf16("dmtp5.lora_B", 4 * H, 64);
+-    m.w_tree = up_bf16("dmtp5.W_tree", 4 * 64, H);
+-    {
++    if (!exl3) {
++        m.slot_pos = up_bf16("dmtp5.slot_pos_emb", 4, H);
++        m.lora_A = up_bf16("dmtp5.lora_A", 4 * 64, 2 * H);
++        m.lora_B = up_bf16("dmtp5.lora_B", 4 * H, 64);
++        m.w_tree = up_bf16("dmtp5.W_tree", 4 * 64, H);
+         const ncx::Tensor* cw = need("dmtp5.conf_head.weight");
+         const ncx::Tensor* cb2 = need("dmtp5.conf_head.bias");
+         m.conf_w.assign((const float*)P->ptr(*cw), (const float*)P->ptr(*cw) + H);
+@@ -82,6 +88,14 @@ bool Engine::load_dmtp(const std::string& path) {
+             uint16_t fl = x.flags;
+             if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
+             if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
++            if (fq2) {
++                if (!strata_fitq2::is_slab_code(x.c1) || !strata_fitq2::is_slab_code(x.c2)) bad_exl3("invalid FITQ2 MTP slab code");
++                const size_t e1 = strata_fitq2::matrix_pack_bytes_from_idx(strata_fitq2::slab_code_idx(x.c1), IDIM, LAT);
++                const size_t e2 = strata_fitq2::matrix_pack_bytes_from_idx(strata_fitq2::slab_code_idx(x.c2), LAT, IDIM);
++                if (x.w2off != e1 || x.bytes != e1 + e2) bad_exl3("invalid FITQ2 MTP expert payload");
++            } else if (exl3 && (x.c1 != 4 || x.c2 != 4 || x.w2off != 796160 || x.bytes != 1592320)) {
++                bad_exl3("invalid MTP expert payload");
++            }
+             tab[i].base = m.d_sec4 + (x.off - m.pack.sec_off[4]);
+             tab[i].w2off = x.w2off;
+             tab[i].c1 = x.c1;
+@@ -92,9 +106,13 @@ bool Engine::load_dmtp(const std::string& path) {
+         m.d_exp = dalloc<ncx::ExpDesc>(tab.size());
+         CK(cudaMemcpy(m.d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+     }
++    if (fq2) fitq2_bind(m.d_exp, 1);
++    else if (exl3) exl3_bind(m.d_exp, 1);
+     P = &pack;
+-    // the 32K draft head lives in Section 2 of the TRUNK pack (draft32k_ids_i32 + draft32k_mxfp4_slab)
+-    {
++    if (exl3) {
++        if (!lm_head.bf && !lm_head.n_exl) bad_exl3("missing shared output weights");
++        m.head = lm_head.bf;
++    } else {
+         const ncx::Json* lay = pack.manifest.get("section2_layout");
+         const ncx::Json* ji = lay ? lay->get("draft32k_ids_i32") : nullptr;
+         const ncx::Json* js = lay ? lay->get("draft32k_mxfp4_slab") : nullptr;
+@@ -130,7 +148,7 @@ bool Engine::load_dmtp(const std::string& path) {
+     m.qbuf = dalloc<bf16>(4 * 64 + 64);
+     m.cproj = dalloc<bf16>(64 * 64);
+     m.pall = dalloc<bf16>(4 * 64 * 64);
+-    m.d_lg = dalloc<float>((size_t)4 * 32768);
++    m.d_lg = dalloc<float>(exl3 ? VOCAB : 4 * 32768);
+     m.d_tp = dalloc<int>(32);
+     m.d_tv = dalloc<float>(32);
+     m.d_pm = dalloc<float>(4);
+@@ -155,7 +173,9 @@ bool Engine::load_dmtp(const std::string& path) {
+     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
+     m.dcut = acfg.dcut;
+     m.loaded = true;
+-    std::fprintf(stderr, "[ncx] DMTP-5 loaded: MTP block + 512 experts + adapter + 32K head in %.1fs (state history for %d GDP layers)\n", now_s() - t0,
++    if (fq2) std::fprintf(stderr, "[ncx] s125 MTP ready: 512 FITQ2 experts, BF16 overlay and shared FITQ2 head\n");
++    else if (exl3) std::fprintf(stderr, "[ncx] s125 MTP ready: 512 EXL3 experts, trained BF16 overlay, shared compressed EXL3 262144-token head\n");
++    else std::fprintf(stderr, "[ncx] DMTP-5 loaded: MTP block + 512 experts + adapter + 32K head in %.1fs (state history for %d GDP layers)\n", now_s() - t0,
+                  (int)(desc.size() / 4));
+     return true;
+ }
+@@ -181,8 +201,12 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16*
+     nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, N, NEXP, H, st);
+     nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, N, NEXP, mtp_topk, ROUTED_SCALE, true, st);
+     nc_bf16_linear(cb, d_shortcut, l.down, d_latent, N, LAT, H, st);
+-    ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, mtp_topk, CLAMP, d_e8p, xs, d_zroute, st);
+-    nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
++    if (ip609) fitq2_route(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, mtp_topk, d_znorm, l.expert_norm, st);
++    else if (ip586) exl3_route(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, mtp_topk, d_znorm, l.expert_norm, st);
++    else {
++        ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, mtp_topk, CLAMP, d_e8p, xs, d_zroute, st);
++        nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
++    }
+     nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, N, H, LAT, st);
+     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
+     qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
+diff --git a/engine/src/nemochonk/ncx/ncx_exl3_load.inc b/engine/src/nemochonk/ncx/ncx_exl3_load.inc
+new file mode 100644
+index 0000000..c12dce4
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_exl3_load.inc
+@@ -0,0 +1,204 @@
++// EXL3 v2: Keep QLin EXL3 trunk & lm_head compressed in VRAM (on-the-fly mul1 MMA),
++// decode small non-QLin projections once, load empirical routing prior, and use Strata's
++// native dynamic LRU VRAM expert pool.
++int lora_count = 0;
++int exl3_linears = 0;
++int exl3_compressed_linears = 0;
++
++static void bad_exl3(const std::string& msg) {
++    std::fprintf(stderr, "EXL3 input error: %s\n", msg.c_str());
++    std::exit(3);
++}
++
++void upload_exl3(const ncx::Tensor& t, bf16* dest, int n, int k) {
++    const auto* src = P->ptr(t);
++    if (t.fmt == "BF16" || t.fmt == "F16") {
++        if (t.bytes != size_t(n) * k * 2) bad_exl3(t.name);
++        CK(cudaMemcpy(dest, src, t.bytes, cudaMemcpyHostToDevice));
++        if (t.fmt == "F16") {
++            ip586_half_cast<<<(n * k + 255) / 256, 256, 0, st>>>(dest, n * k);
++            CK(cudaStreamSynchronize(st));
++        }
++        return;
++    }
++    if (t.fmt.rfind("FITQ2_", 0) == 0) {
++        const int code_id = std::atoi(t.fmt.c_str() + 6);
++        const int cidx = fitq2::code_index_from_id(code_id);
++        if (cidx < 0 || (n & 127) || (k & 127)) bad_exl3(t.name + " " + t.fmt);
++        if (t.bytes != strata_fitq2::matrix_pack_bytes_from_idx(cidx, size_t(n), size_t(k))) bad_exl3(t.name + " length");
++        fitq2_dequant_linear(src, t.bytes, n, k, code_id, dest, st);
++        CK(cudaStreamSynchronize(st));
++        ++exl3_linears;
++        return;
++    }
++    const int k2 = t.fmt.rfind("EXL3_", 0) == 0 ? std::atoi(t.fmt.c_str() + 5) : 0;
++    if (k2 < 2 || k2 > 16 || n % 128 || k % 128) bad_exl3(t.name + " " + t.fmt);
++    const size_t trellis = size_t(n) * k * k2 / 16;
++    if (t.bytes != trellis + 2 * size_t(n + k)) bad_exl3(t.name + " length");
++    ensure_stage(t.bytes);
++    CK(cudaMemcpy(d_stage, src, t.bytes, cudaMemcpyHostToDevice));
++    auto* scales = reinterpret_cast<const __half*>(reinterpret_cast<uint8_t*>(d_stage) + trellis);
++    exl3_linear(d_stage, scales, scales + k, dest, n, k, k2, st);
++    CK(cudaStreamSynchronize(st));
++    ++exl3_linears;
++}
++
++Exl3Sub upload_exl3_sub(const ncx::Tensor& t, int n, int k, int row_off) {
++    if (t.fmt.rfind("FITQ2_", 0) == 0) {
++        const int code_id = std::atoi(t.fmt.c_str() + 6);
++        const int cidx = fitq2::code_index_from_id(code_id);
++        if (cidx < 0 || (n & 127) || (k & 127)) bad_exl3(t.name + " " + t.fmt);
++        const size_t trellis_bytes = strata_fitq2::trellis_bytes_from_idx(cidx, size_t(n), size_t(k));
++        if (t.bytes != strata_fitq2::matrix_pack_bytes_from_idx(cidx, size_t(n), size_t(k))) bad_exl3(t.name + " length");
++        uint8_t* d_raw = dalloc<uint8_t>(t.bytes, &bytes_trunk);
++        CK(cudaMemcpy(d_raw, P->ptr(t), t.bytes, cudaMemcpyHostToDevice));
++        ++exl3_linears;
++        ++exl3_compressed_linears;
++        Exl3Sub sub;
++        sub.trellis = reinterpret_cast<const uint32_t*>(d_raw);
++        sub.suh = reinterpret_cast<const __half*>(d_raw + trellis_bytes);
++        sub.svh = reinterpret_cast<const __half*>(d_raw + trellis_bytes + size_t(k) * 2);
++        sub.srow = reinterpret_cast<const float*>(d_raw + trellis_bytes + size_t(k + n) * 2);
++        sub.N_sub = n;
++        sub.row_off = row_off;
++        sub.k2 = int(fitq2::kCodeTable[cidx].k_x4 / 2);
++        sub.is_fitq2 = true;
++        sub.code_id = code_id;
++        return sub;
++    }
++    const int k2 = t.fmt.rfind("EXL3_", 0) == 0 ? std::atoi(t.fmt.c_str() + 5) : 0;
++    if (k2 < 2 || k2 > 16 || n % 128 || k % 128) bad_exl3(t.name + " " + t.fmt);
++    const size_t trellis_bytes = size_t(n) * k * k2 / 16;
++    const size_t su_bytes = size_t(k) * 2;
++    const size_t sv_bytes = size_t(n) * 2;
++    if (t.bytes != trellis_bytes + su_bytes + sv_bytes) bad_exl3(t.name + " length");
++    uint8_t* d_raw = dalloc<uint8_t>(t.bytes, &bytes_trunk);
++    CK(cudaMemcpy(d_raw, P->ptr(t), t.bytes, cudaMemcpyHostToDevice));
++    ++exl3_linears;
++    ++exl3_compressed_linears;
++    Exl3Sub sub;
++    sub.trellis = reinterpret_cast<const uint32_t*>(d_raw);
++    sub.suh = reinterpret_cast<const __half*>(d_raw + trellis_bytes);
++    sub.svh = reinterpret_cast<const __half*>(d_raw + trellis_bytes + su_bytes);
++    sub.N_sub = n;
++    sub.row_off = row_off;
++    sub.k2 = k2;
++    return sub;
++}
++
++QLin exl3_gdp(const std::string& prefix) {
++    QLin w;
++    w.N = GDP_FUSED;
++    w.K = H;
++    const char* exl_names[] = {"wq", "wk", "wv", "wo_gate"};
++    const int exl_dims[] = {DQ, DK, DV, DG};
++    int row_off = 0;
++    w.n_exl = 4;
++    for (int i = 0; i < 4; ++i) {
++        const auto* t = need(prefix + exl_names[i] + ".weight");
++        if (t->numel() != exl_dims[i] * H) bad_exl3(t->name + " GDP shape");
++        w.exl[i] = upload_exl3_sub(*t, exl_dims[i], H, row_off);
++        if (i == 0) {
++            w.pf_ptr = w.exl[0].trellis;
++            w.pf_bytes = w.exl[0].is_fitq2 ? strata_fitq2::trellis_bytes_from_idx(fitq2::code_index_from_id(w.exl[0].code_id), size_t(exl_dims[0]), size_t(H)) : size_t(exl_dims[0]) * H * w.exl[0].k2 / 16;
++        }
++        row_off += exl_dims[i];
++    }
++    w.tail_off = row_off;
++    w.tail_n = DD + DB;
++    w.bf_tail = dalloc<bf16>(size_t(w.tail_n) * H, &bytes_trunk);
++    const auto* td = need(prefix + "w_decay.weight");
++    const auto* tb = need(prefix + "w_beta.weight");
++    if (td->numel() != DD * H || tb->numel() != DB * H) bad_exl3(prefix + " GDP decay/beta shape");
++    upload_exl3(*td, w.bf_tail, DD, H);
++    upload_exl3(*tb, w.bf_tail + size_t(DD) * H, DB, H);
++    return w;
++}
++
++IP586Lora load_lora(const std::string& stem, int n, int k) {
++    IP586Lora pair{};
++    if (!ip586 || !tensor(stem + ".lora_A.weight")) return pair;
++    pair.a = up_bf16(stem + ".lora_A.weight", 3, k);
++    pair.b = up_bf16(stem + ".lora_B.weight", n, 3);
++    ++lora_count;
++    return pair;
++}
++
++void prepare_ip586_expert_pool(const std::string& model_path) {
++    if (ip609) fitq2_init(Tmax);
++    else exl3_init(Tmax);
++    const size_t count = pack.experts.size();
++    if (count != 28 * NEXP) bad_exl3("unexpected expert count");
++    int hist[16] = {};
++    if (ip609) {
++        for (size_t i = 0; i < count; ++i) {
++            const auto& x = pack.experts[i];
++            if (!strata_fitq2::is_slab_code(x.c1) || !strata_fitq2::is_slab_code(x.c2)) bad_exl3("unexpected FITQ2 slab code");
++            const int idx1 = strata_fitq2::slab_code_idx(x.c1), idx2 = strata_fitq2::slab_code_idx(x.c2);
++            const size_t e1 = strata_fitq2::matrix_pack_bytes_from_idx(idx1, IDIM, LAT);
++            const size_t e2 = strata_fitq2::matrix_pack_bytes_from_idx(idx2, LAT, IDIM);
++            if (x.w2off != e1 || x.bytes != e1 + e2) bad_exl3("invalid FITQ2 expert length");
++            ++hist[idx1];
++        }
++    } else {
++        for (size_t i = 0; i < count; ++i) {
++            const auto& x = pack.experts[i];
++            if (x.c1 < 4 || x.c1 > 6 || x.c2 != x.c1) bad_exl3("unexpected expert width");
++            const size_t len = size_t(LAT) * IDIM * x.c1 / 16 + 2 * (LAT + IDIM);
++            if (x.w2off != len || x.bytes != len * 2) bad_exl3("invalid expert length");
++            ++hist[x.c1];
++        }
++        if (hist[4] != 12329 || hist[5] != 1434 || hist[6] != 573) bad_exl3("expert width counts");
++    }
++
++    std::string counts_path;
++    if (const char* env_p = std::getenv("NCX_EXL3_COUNTS")) counts_path = env_p;
++    else {
++        const auto slash = model_path.find_last_of('/');
++        const std::string dir = (slash == std::string::npos) ? "." : model_path.substr(0, slash);
++        counts_path = dir + "/../public_expert_counts.tsv";
++    }
++    FILE* cf = std::fopen(counts_path.c_str(), "r");
++    if (!cf && ip609) {
++        for (size_t idx = 0; idx < count; ++idx)
++            pack.experts[idx].p_hit = float(1592320.0 / double(pack.experts[idx].bytes));
++        fitq2_preload_pool_scales(pack);
++        std::fprintf(stderr, "[ncx] FITQ2 pool ready (uniform prior; scales cached)\n");
++        return;
++    }
++    if (!cf) bad_exl3("cannot open routing prior TSV: " + counts_path);
++    std::vector<double> raw(count, -1.0);
++    std::vector<double> lsum(28, 0.0);
++    char line[256];
++    size_t seen = 0;
++    while (std::fgets(line, sizeof(line), cf)) {
++        int l = -1, e = -1;
++        double c = 0.0;
++        if (std::sscanf(line, "%d %d %lf", &l, &e, &c) == 3 && l >= 0 && l < 28 && e >= 0 && e < NEXP && c >= 0.0) {
++            const size_t idx = size_t(l) * NEXP + size_t(e);
++            if (raw[idx] < 0.0) ++seen;
++            raw[idx] = c;
++            lsum[size_t(l)] += c;
++        }
++    }
++    std::fclose(cf);
++    if (seen != count) bad_exl3("incomplete routing prior TSV (" + std::to_string(seen) + " of 14336)");
++    for (int l = 0; l < 28; ++l) {
++        const double denom = std::max(1.0, lsum[size_t(l)]) + 0.512;
++        for (int e = 0; e < NEXP; ++e) {
++            const size_t idx = size_t(l) * NEXP + size_t(e);
++            const double prob = (raw[idx] + 1e-3) / denom;
++            const double size_ratio = 1592320.0 / double(pack.experts[idx].bytes);
++            pack.experts[idx].p_hit = float(prob * size_ratio);
++        }
++    }
++
++    if (ip609) {
++        fitq2_preload_pool_scales(pack);
++        std::fprintf(stderr, "[ncx] FITQ2 routed pool: prior loaded (%s); scales cached\n", counts_path.c_str());
++    } else {
++        exl3_preload_pool_scales(pack);
++        std::fprintf(stderr, "[ncx] EXL3 mul1: 2/2.5/3 bpw = %d/%d/%d; routing prior loaded (%s); scales cached\n",
++                     hist[4], hist[5], hist[6], counts_path.c_str());
++    }
++}
+diff --git a/engine/src/nemochonk/ncx/ncx_exl3_lora.cuh b/engine/src/nemochonk/ncx/ncx_exl3_lora.cuh
+new file mode 100644
+index 0000000..b2d8c1b
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_exl3_lora.cuh
+@@ -0,0 +1,50 @@
++// EXL3. PEFT rank 3, alpha 3. Apply B(Ax) to activations without changing
++// any weight or materializing a merged checkpoint.
++struct IP586Lora { const bf16* a = nullptr; const bf16* b = nullptr; };
++
++struct Exl3Sub {
++    const uint32_t* trellis = nullptr;
++    const __half* suh = nullptr;
++    const __half* svh = nullptr;
++    int N_sub = 0;
++    int row_off = 0;
++    int k2 = 0;
++    bool is_fitq2 = false;
++    int code_id = 0;
++    const float* srow = nullptr;
++};
++
++__global__ void ip586_half_cast(bf16* data, int length) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < length) data[i] = __float2bfloat16(__half2float(reinterpret_cast<__half*>(data)[i]));
++}
++
++__global__ void ip586_lora_add(IP586Lora l, const bf16* x, bf16* y, int n, int k) {
++    __shared__ float accum[3][8];
++    const int tid = threadIdx.x, row = blockIdx.x;
++    float sums[3] = {};
++    for (int i = tid; i < k; i += 256) {
++        float v = __bfloat162float(x[size_t(row) * k + i]);
++        #pragma unroll
++        for (int r = 0; r < 3; ++r) sums[r] += v * __bfloat162float(l.a[r * k + i]);
++    }
++    #pragma unroll
++    for (int r = 0; r < 3; ++r) {
++        for (int j = 16; j; j >>= 1) sums[r] += __shfl_down_sync(0xffffffff, sums[r], j);
++        if ((tid & 31) == 0) accum[r][tid / 32] = sums[r];
++    }
++    __syncthreads();
++    if (tid < 3) {
++        float v = accum[tid][0];
++        for (int j = 1; j < 8; ++j) v += accum[tid][j];
++        accum[tid][0] = v;
++    }
++    __syncthreads();
++    for (int i = tid; i < n; i += 256) {
++        float delta = 0;
++        #pragma unroll
++        for (int r = 0; r < 3; ++r) delta += accum[r][0] * __bfloat162float(l.b[i * 3 + r]);
++        auto& out = y[size_t(row) * n + i];
++        out = __float2bfloat16(__bfloat162float(out) + delta);
++    }
++}
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 7096034..babf39f 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -10,10 +10,13 @@
+ //   ncx run     --model PACK --ids 1,2,3 [--gen N]    greedy decode from token ids
+ //   ncx golden  --model PACK --prompts prompts.json --out DIR [--max-prompts N]   teacher-forced top-64 + lse per position
+ //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
++#include "../image/vae/safetensors_lite.hpp"
+ #include "nc_kernels.cuh"
+ #include "ncx_arch.hpp"
+ #include "ncx_cpu_expert.hpp"
+ #include "ncx_kernels.hpp"
++#include "ip609/fitq2_only.hpp"
++#include "ip609/routed_fitq2.hpp"
+ #include "ncx_kvarena.hpp"
+ #include "ncx_pack.hpp"
+ #include "ncx_elastic_hip.hpp"
+@@ -147,12 +150,22 @@ constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOP
+ constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f, ROUTED_SCALE = 3.16f;
+
+ // A trunk linear [N,K]: int8 + per-64 float scale (S8_K re-laid out on the GPU) or plain BF16
++#include "ncx_exl3_lora.cuh"
++#include "ip609/breadchonk.cuh"
+ struct QLin {
++    IP586Lora lora;
++    BreadPair bread;
+     int N = 0, K = 0;
+     bool fwht = false;
+     int8_t* q = nullptr;
+     float* sc = nullptr;
+     bf16* bf = nullptr;
++    Exl3Sub exl[4] = {};
++    int n_exl = 0;
++    bf16* bf_tail = nullptr;
++    int tail_off = 0, tail_n = 0;
++    const void* pf_ptr = nullptr;
++    size_t pf_bytes = 0;
+ };
+
+ struct Gdp {
+@@ -167,6 +180,7 @@ struct Gdp {
+ };
+ struct Dsa {
+     QLin wq, wo;
++    BreadPair bread_k, bread_v;
+     bf16 *wk = nullptr, *wv = nullptr, *idx_wk = nullptr, *idx_wq_b = nullptr, *idx_wp = nullptr;
+     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
+     bf16 *kc = nullptr, *vc = nullptr, *ikc = nullptr;
+@@ -187,6 +201,8 @@ struct Layer {
+     float* router_bias = nullptr;
+     bf16 *down = nullptr, *up = nullptr;
+     QLin sh_w1, sh_w2;
++    bf16* expert_norm = nullptr;
++    IP586Lora up_lora;
+ };
+
+ // routed-expert storage: either every slab resident in one exact copy of Section 4 (FULL), or a slot pool in VRAM
+@@ -218,6 +234,8 @@ struct Tier {
+ struct Engine;
+ static Engine* g_prof_engine = nullptr;
+ struct Engine {
++    bool ip586 = false;
++    bool ip609 = false;
+     ncx::Pack pack;
+     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
+     int max_ctx = 8192, Tmax = 512;
+@@ -242,6 +260,7 @@ struct Engine {
+     uint8_t* d_sec4 = nullptr;
+     ncx::ExpDesc* d_exp = nullptr;  // [n_moe * 512]
+     Tier tier;
++    size_t other_uma_bytes = 0;
+     double vram_cap_gib = 0;        // 0 = whole GPU
+     double ram_gib = -1;            // pinned host budget for cold experts, <0 = auto
+     float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
+@@ -342,7 +361,9 @@ struct Engine {
+     size_t stage_cap = 0;
+     size_t bytes_trunk = 0, bytes_experts = 0, bytes_state = 0;
+     int pos = 0;
+-    std::string taps_dir;
++    std::string taps_dir, bread_path;
++    BreadWeights bread;
++    bool allow_look = true, allow_pred = true;
+
+     // scratch
+     float* d_streams = nullptr;
+@@ -585,6 +606,8 @@ struct Engine {
+         stage_cap = n;
+     }
+
++    #include "ncx_exl3_load.inc"
++
+     // tensor -> BF16 [N,K] on the GPU (decoding + inverse FWHT128 when the pack says so)
+     bf16* up_bf16(const std::string& name, int64_t N, int64_t K) {
+         const ncx::Tensor* t = need(name);
+@@ -594,7 +617,9 @@ struct Engine {
+         }
+         bf16* d = dalloc<bf16>((size_t)(N * K), &bytes_trunk);
+         const uint8_t* src = P->ptr(*t);
+-        if (t->code == ncx::C_BF16) {
++        if (ip586 && t->code != ncx::C_F32) {
++            upload_exl3(*t, d, int(N), int(K));
++        } else if (t->code == ncx::C_BF16) {
+             CK(cudaMemcpy(d, src, (size_t)(N * K) * 2, cudaMemcpyHostToDevice));
+         } else if (t->code == ncx::C_F32) {
+             std::vector<uint16_t> tmp((size_t)(N * K));
+@@ -611,6 +636,16 @@ struct Engine {
+     }
+     float* up_f32(const std::string& name, int64_t n) {
+         const ncx::Tensor* t = need(name);
++        if (ip586 && t->numel() == n && (t->fmt == "BF16" || t->fmt == "F16")) {
++            std::vector<float> tmp(n);
++            for (int64_t i = 0; i < n; ++i) {
++                if (t->fmt == "F16") tmp[i] = __half2float(reinterpret_cast<const __half*>(P->ptr(*t))[i]);
++                else tmp[i] = __bfloat162float(reinterpret_cast<const bf16*>(P->ptr(*t))[i]);
++            }
++            float* dst = dalloc<float>(n, &bytes_trunk);
++            CK(cudaMemcpy(dst, tmp.data(), n * sizeof(float), cudaMemcpyHostToDevice));
++            return dst;
++        }
+         if (t->numel() != n || t->code != ncx::C_F32) {
+             std::fprintf(stderr, "tensor %s: expected F32 x %lld\n", name.c_str(), (long long)n);
+             std::exit(3);
+@@ -626,8 +661,17 @@ struct Engine {
+         QLin w;
+         w.N = (int)N;
+         w.K = (int)K;
++        if (ip586 && (t->fmt.rfind("EXL3_", 0) == 0 || t->fmt.rfind("FITQ2_", 0) == 0)) {
++            w.n_exl = 1;
++            w.exl[0] = upload_exl3_sub(*t, (int)N, (int)K, 0);
++            w.pf_ptr = w.exl[0].trellis;
++            w.pf_bytes = w.exl[0].is_fitq2 ? strata_fitq2::trellis_bytes_from_idx(fitq2::code_index_from_id(w.exl[0].code_id), size_t(N), size_t(K)) : size_t(N) * K * w.exl[0].k2 / 16;
++            w.lora = load_lora(name.substr(0, name.size() - 7), N, K);
++            return w;
++        }
+         if (t->code != ncx::C_S8_K || (K % 512) != 0) {
+             w.bf = up_bf16(name, N, K);
++            if (ip586) w.lora = load_lora(name.substr(0, name.size() - 7), N, K);
+             return w;
+         }
+         if (t->numel() != N * K || K % 512) {
+@@ -676,7 +720,33 @@ struct Engine {
+     }
+     // y[M,N] (bf16) = W x[M,K]
+     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
+-        if (w.bf) { nc_bf16_linear(cb, x, w.bf, y, M, w.N, w.K, st); return; }
++        if (w.n_exl) {
++            for (int s = 0; s < w.n_exl; ++s) {
++                const auto& sub = w.exl[s];
++                if (sub.is_fitq2) {
++                    fitq2_gemm_bf16(reinterpret_cast<const uint8_t*>(sub.trellis), sub.code_id, x, y + sub.row_off, M, sub.N_sub, w.K, w.N, st);
++                } else {
++                    exl3_gemm_bf16(sub.trellis, sub.suh, sub.svh, x, y + sub.row_off, M, sub.N_sub, w.K, w.N, sub.k2, st);
++                }
++            }
++            if (w.bf_tail) {
++                bf16* tmp = exl3_tail_scratch();
++                for (int m0 = 0; m0 < M; m0 += 256) {
++                    const int mc = std::min(M - m0, 256);
++                    nc_bf16_linear(cb, x + (size_t)m0 * w.K, w.bf_tail, tmp, mc, w.tail_n, w.K, st);
++                    CK(cudaMemcpy2DAsync(y + (size_t)m0 * w.N + w.tail_off, (size_t)w.N * 2, tmp, (size_t)w.tail_n * 2, (size_t)w.tail_n * 2, (size_t)mc, cudaMemcpyDeviceToDevice, st));
++                }
++            }
++            if (w.lora.a) ip586_lora_add<<<M, 256, 0, st>>>(w.lora, x, y, w.N, w.K);
++            apply_bread(w.bread, x, y, M, w.N, w.K, st);
++            return;
++        }
++        if (w.bf) {
++            nc_bf16_linear(cb, x, w.bf, y, M, w.N, w.K, st);
++            if (w.lora.a) ip586_lora_add<<<M, 256, 0, st>>>(w.lora, x, y, w.N, w.K);
++            apply_bread(w.bread, x, y, M, w.N, w.K, st);
++            return;
++        }
+         if (use_pp && M >= 32 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
+         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
+         if (M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_bf16(w.q, w.sc, x, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
+@@ -694,6 +764,11 @@ struct Engine {
+     }
+     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
+     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
++        if (w.n_exl) {
++            nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
++            qlin(w, x, M, y);
++            return;
++        }
+         if (!w.bf && use_pp && M >= 32 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+         if (!w.bf && M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+         if (!w.bf && M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_bf16(w.q, w.sc, x, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+@@ -721,7 +796,7 @@ struct Engine {
+     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
+     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
+     void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
+-        if (!w.bf && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
++        if (!w.bf && !w.n_exl && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
+             ncx::WrArgs wr;
+             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
+             ncx::launch_gemv_q8f_write(w.q, w.sc, x, w.N, w.K, w.fwht, act, CLAMP, wr, st);
+@@ -733,6 +808,15 @@ struct Engine {
+     }
+     // y[M,N] (float) = W x[M,K]
+     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
++        if (w.n_exl) {
++            const auto& sub = w.exl[0];
++            if (sub.is_fitq2) {
++                fitq2_gemm_f32(reinterpret_cast<const uint8_t*>(sub.trellis), sub.code_id, x, y, M, w.N, w.K, w.N, st);
++            } else {
++                exl3_gemm_f32(sub.trellis, sub.suh, sub.svh, x, y, M, w.N, w.K, w.N, sub.k2, st);
++            }
++            return;
++        }
+         if (w.bf) { nc_bf16_linear_f32(cb, x, w.bf, y, M, w.N, w.K, st); return; }
+         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_f32(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, st); return; }
+         static const bool head_split = std::getenv("NCX_HEAD_SPLIT") != nullptr && std::atoi(std::getenv("NCX_HEAD_SPLIT")) != 0;
+@@ -768,7 +852,8 @@ struct Engine {
+     void embed_rows(const int* ids, int T) {
+         for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
+         CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
+-        ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
++        if (embed_t->code == ncx::C_BF16) CK(cudaMemcpyAsync(d_emb, d_emb_raw, size_t(T) * H * 2, cudaMemcpyDeviceToDevice, st));
++        else ncx::launch_decode_bf16(embed_t->code, d_emb_raw, T, H, embed_t->fwht, d_e8p, d_emb, st);
+         if (img_active)  // [IMG] (id 10) positions take the next row of the vision encoder output
+             for (int t = 0; t < T; ++t)
+                 if (ids[t] == 10 && img_next < img_count) { CK(cudaMemcpyAsync(d_emb + (size_t)t * H, img_emb.data() + img_next * H, (size_t)H * 2, cudaMemcpyHostToDevice, st)); ++img_next; }
+@@ -783,9 +868,10 @@ struct Engine {
+         const double ctx_overhead = 0.78 * GIB;  // CUDA context + cuBLAS + loaded kernel modules (calibrated)
+         double trunk = 2048;
+         for (const auto& t : pack.tensors) {
+-            if (t.name.rfind("sq.", 0) == 0 || t.name == "tok_embeddings.weight") continue;
++            if (t.name.rfind("sq.", 0) == 0 || t.name == "tok_embeddings.weight" || t.name.rfind("model.vision_", 0) == 0 || t.name.rfind("model.multi_modal_", 0) == 0) continue;
+             const double n = (double)t.numel();
+-            if (t.code == ncx::C_S8_K) trunk += n * 17.0 / 16.0;
++            if ((t.fmt.rfind("EXL3_", 0) == 0 || t.fmt.rfind("FITQ2_", 0) == 0) && t.name.find("routed_expert_") == std::string::npos && t.name.find(".attention.wk.") == std::string::npos && t.name.find(".attention.wv.") == std::string::npos) trunk += (double)t.bytes;
++            else if (t.code == ncx::C_S8_K) trunk += n * 17.0 / 16.0;
+             else if (t.code == ncx::C_F32 && (t.name.find("read_logit") != std::string::npos || t.name.find("write_logit") != std::string::npos ||
+                                                t.name.find("retention_logit") != std::string::npos || t.name.find("A_log") != std::string::npos ||
+                                                t.name.find("dt_bias") != std::string::npos || t.name.find("router_biases") != std::string::npos))
+@@ -801,7 +887,7 @@ struct Engine {
+         int ngdp = 0, ndsa = 0;
+         for (int lid : pack.layer_ids) {
+             const std::string pre = "layers." + std::to_string(lid) + ".";
+-            if (pack.find(pre + "attention.w_gdp_in.weight")) ++ngdp;
++            if (pack.find(pre + "attention.w_gdp_in.weight") || pack.find(pre + "attention.wo_gate.weight")) ++ngdp;
+             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
+         }
+         if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
+@@ -830,6 +916,11 @@ struct Engine {
+         p.ctx_gib = ctx_overhead / GIB;
+         p.trunk = trunk / GIB;
+         p.state = state / GIB;
++        if (pack.manifest.get("ip609_fitq2")) {
++            sc += pack.experts.size() * (8.0 * (LAT + IDIM) + 32.0);
++            sc += strata_fitq2::fitq2_moe_scratch_bytes(256, LAT, IDIM)
++                + strata_fitq2::fitq2_gemm_scratch_bytes(256, 16384, 12288, 4);
++        }
+         p.scratch = sc / GIB;
+         const double budget = (cap_gib > 0 ? std::min(total_gib, cap_gib) : total_gib);
+         p.budget = budget;
+@@ -912,7 +1003,18 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+         std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
+         return false;
+     }
+-    if (!pack.have_e8p) {
++    const auto* mixed = pack.manifest.get("ip586_exl3");
++    const auto* fq2m = pack.manifest.get("ip609_fitq2");
++    ip609 = fq2m && fq2m->b;
++    ip586 = (mixed && mixed->b) || ip609;
++#if defined(STRATA_USE_HIP)
++    if (ip586 && !ip609) { std::fprintf(stderr, "Legacy EXL3 requires the CUDA backend.\n"); return false; }
++#endif
++    if (ip586 && (peer_dev >= 0 || pack.layer_ids.size() != 40 || pack.moe_ids.size() != 28)) {
++        std::fprintf(stderr, "EXL3/FITQ2 needs the 40-block, 28-MoE target and a single GPU\n");
++        return false;
++    }
++    if (!ip586 && !pack.have_e8p) {
+         std::fprintf(stderr, "pack has no sq.e8p_tables\n");
+         return false;
+     }
+@@ -947,6 +1049,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+             ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::set_bw_experts(acfg.bw_experts); ncx::set_grouped_f16(acfg.grouped_f16); ncx::set_grouped_i8(acfg.grouped_i8); ncx::arch_print(arch, acfg); arch_ready = true;
+             overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
+             ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
++        // The shared-memory simulation caps this engine only. Leave other allocations outside its budget.
++        if (ip609 && arch.integrated && vram_cap_gib > 0 && std::getenv("NCX_UMA_CAP")) {
++            other_uma_bytes = tb0 - fb0;
++            if (fb0 < (vram_cap_gib + 6) * 1073741824.) {
++                std::fprintf(stderr, "Insufficient free system memory for the requested UMA simulation.\n");
++                return false;
++            }
++        }
+         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
+         plan_total_gib = p.total;
+         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
+@@ -980,6 +1090,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+     d_amax_val = dalloc<float>(64);
+     d_e8p = dalloc<uint8_t>(2048);
+     CK(cudaMemcpy(d_e8p, pack.e8p, 2048, cudaMemcpyHostToDevice));
++    if (ip586) {
++        use_fuse2 = false;
++        acfg.spec_mtp = true;
++    }
+
+     // ---------------- trunk ----------------
+     size_t used0 = 0;
+@@ -988,7 +1102,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+         ncx_mem_info(&fb, &tb);
+         used0 = tb - fb;  // CUDA context + cuBLAS handle
+     }
++    if (!bread_path.empty()) {
++        if (!ip609) BreadWeights::fail("expected the original FITQ2 pack");
++        bread.load(bread_path, bytes_trunk);
++    }
+     embed_t = need("tok_embeddings.weight");
++    if (ip586 && (embed_t->code != ncx::C_BF16 || embed_t->bytes != size_t(VOCAB) * H * 2))
++        bad_exl3("expected BF16 embedding table");
+     emb_row_bytes = (size_t)ncx::matrix_bytes(embed_t->code, 1, H);
+     emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
+     CK(cudaMallocHost(&h_emb_raw, (size_t)std::max(tmax, pp_max) * emb_row_bytes));
+@@ -1010,10 +1130,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+             l.a_read = up_f32(p + "attention_connection.reader.read_logit", 3);
+             l.a_write = up_f32(p + "attention_connection.writer.write_logit", 3);
+             l.a_ret = up_f32(p + "attention_connection.writer.discount.retention_logit", 3);
+-            if (tensor(p + "attention.w_gdp_in.weight")) {
++            if (tensor(p + "attention.w_gdp_in.weight") || (ip586 && tensor(p + "attention.wo_gate.weight"))) {
+                 l.mixer = 1;
+                 Gdp& g = l.gdp;
+-                g.w_in = up_q(p + "attention.w_gdp_in.weight", GDP_FUSED, H);
++                g.w_in = ip586 ? exl3_gdp(p + "attention.") : up_q(p + "attention.w_gdp_in.weight", GDP_FUSED, H);
+                 g.wo = up_q(p + "attention.wo.weight", H, DG);
+                 g.conv_w = up_bf16(p + "attention.w_conv1d.weight", DQ + DK + DV, 4);
+                 g.A_log = up_f32(p + "attention.decay.A_log", GDP_HEADS);
+@@ -1067,6 +1187,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+                 l.router_bias = up_f32(p + "router_biases", NEXP);
+                 l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
+                 l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
++                if (ip586) {
++                    l.expert_norm = up_bf16(p + "routed_expert_norm.weight", 1, LAT);
++                    l.up_lora = load_lora(p + "routed_expert_up_proj", H, LAT);
++                }
+                 l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
+                 l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
+             }
+@@ -1074,6 +1198,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+         {   // L2 warm-up ranges (sp-trunk)
+             auto addq = [&](const QLin& w) {
+                 if (w.q) { l.pf.emplace_back(w.q, (size_t)w.N * w.K); l.pf.emplace_back(w.sc, (size_t)w.N * w.K / 64 * 4); }
++                else if (w.n_exl && w.pf_ptr) l.pf.emplace_back(w.pf_ptr, w.pf_bytes);
+                 else if (w.bf) l.pf.emplace_back(w.bf, (size_t)w.N * w.K * 2);
+             };
+             if (l.mixer == 1) { addq(l.gdp.w_in); addq(l.gdp.wo); }
+@@ -1086,12 +1211,33 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+                 l.pf.emplace_back(l.up, (size_t)H * LAT * 2);
+             }
+         }
++        if (bread.weights && l.mixer == 2) {
++            l.dsa.wq.bread = bread.pair(lid, "attention.wq", ATT_HEADS * ATT_HD, H);
++            l.dsa.bread_k = bread.pair(lid, "attention.wk", ATT_HD, H);
++            l.dsa.bread_v = bread.pair(lid, "attention.wv", ATT_HD, H);
++            l.dsa.wo.bread = bread.pair(lid, "attention.wo", H, ATT_HEADS * ATT_HD);
++        }
++        if (bread.weights && l.ffn == 2) {
++            l.sh_w1.bread = bread.pair(lid, "shared_experts.w1", IDIM, H);
++            l.sh_w2.bread = bread.pair(lid, "shared_experts.w2", H, IDIM);
++        }
+         L.push_back(l);
+     }
++    if (bread.weights) {
++        if (bread.pairs != 88 || !bread.header.tensors.empty()) BreadWeights::fail("incomplete projection map");
++        std::fprintf(stderr, "[ncx] BreadChonk rsLoRA loaded 88/88 projections, rank 32, alpha 64\n");
++    }
+     if (moe_slot != (int)pack.moe_ids.size()) {
+         std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
+         return false;
+     }
++    if (ip586) {
++        if (!ip609 && lora_count != 72) bad_exl3("expected all 72 LoRA pairs");
++        if (ip609 && lora_count != 0 && lora_count != 72) bad_exl3("partial LoRA pairs in FITQ2 pack");
++        std::fprintf(stderr, "[ncx] %s trunk tensors: %d total (%d kept compressed in VRAM); PEFT rank 3 on %d projections\n",
++                     ip609 ? "FITQ2" : "EXL3",
++                     exl3_linears, exl3_compressed_linears, lora_count);
++    }
+     pack.release_sec1();
+     double t1 = now_s();
+     std::fprintf(stderr, "[ncx] trunk uploaded: %.2f GiB in %.1fs\n", bytes_trunk / 1073741824.0, t1 - t0);
+@@ -1122,7 +1268,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+     {
+         const char* ppe = std::getenv("NCX_PP_TRUNK");
+         const char* ppx = std::getenv("NCX_PP_X16");
+-        if (Tmax >= 32 && !(ppe && std::atoi(ppe) == 0)) use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : 1);
++        if (!ip586 && Tmax >= 32 && !(ppe && std::atoi(ppe) == 0)) use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : 1);
+     }
+ #endif
+     d_tab = dalloc<ncx::ExpDesc>(NEXP);
+@@ -1138,6 +1284,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+     }
+     (void)used0;
+     if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }  // upload staging is not part of the steady footprint
++    if (ip586) prepare_ip586_expert_pool(path);
+     setup_experts();
+     reset();
+     size_t fb = 0, tb = 0;
+@@ -1225,11 +1372,11 @@ void Engine::setup_experts() {
+     const uint64_t n4 = pack.sec_len[4];
+     size_t fb = 0, tb = 0;
+     ncx_mem_info(&fb, &tb);
+-    const size_t used_now = tb - fb;
++    const size_t used_now = tb - fb - std::min(other_uma_bytes, tb - fb);
+     size_t budget_total = tb;
+     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
+     const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_gib_plan + mtp_gib_plan) * 1073741824.0);
+-    const size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
++    const size_t avail = budget_total > used_now + reserve ? std::min(fb, budget_total - used_now - reserve) : 0;
+     uint32_t max_slab = 0;
+     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
+     tier.slot_bytes = max_slab;
+@@ -1389,6 +1536,7 @@ void Engine::setup_experts() {
+             if (hp) cudaFreeHost(hp);
+         }
+         if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
++        if (ip586) { thr = 0; cpu_calib = false; }
+         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
+         if (thr > 0) {
+             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
+@@ -1427,15 +1575,32 @@ void Engine::setup_experts() {
+             if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
+ #endif
+         }
++        if (ip609) {
++            const double free_gib = ncx_host_avail_bytes() / 1073741824.0;
++            if (free_gib > 0) ram_budget_gib = std::min(ram_budget_gib, std::max(0., free_gib - 6.));
++        }
+         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
+         uint64_t off = 0;
+         std::vector<int> pinned;
+-        for (int g : order) {
++        std::vector<int> pin_order;
++        if (ip586 && tier.nhot > 0 && (size_t)tier.nhot < order.size()) {
++            // Pin 100% of initially non-VRAM experts first, then coldest evictable VRAM tail slots -> 0 SSD reads.
++            pin_order.reserve(order.size());
++            for (size_t i = (size_t)tier.nhot; i < order.size(); ++i) pin_order.push_back(order[i]);
++            for (size_t i = (size_t)tier.nhot; i-- > 0;) pin_order.push_back(order[i]);
++        }
++        for (int g : (pin_order.empty() ? order : pin_order)) {
+             if (off + pack.experts[(size_t)g].bytes > budget) break;
+             tier.pin_off[(size_t)g] = (int64_t)off;
+             off += pack.experts[(size_t)g].bytes;
+             pinned.push_back(g);
+         }
++        if (ip609) {
++            const size_t cold = order.size() - tier.nhot;
++            const size_t unpinned = cold - std::min(cold, pinned.size());
++            std::fprintf(stderr, "[ncx] FITQ2 cold experts %zu, unpinned %zu%s\n", cold, unpinned,
++                         unpinned ? " (file reads possible)" : "");
++        }
+         tier.pin_bytes = off;
+         if (off > 0) {
+             CK(cudaMallocHost(&tier.h_pin, (size_t)off));
+@@ -1686,8 +1851,12 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
+     if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
+     CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+     CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+-    ncx::set_expert_rows(T);
+-    ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
++    if (ip609) fitq2_expert_pairs(base_g / NEXP, d_tab, d_topk_ids, d_pairs, npairs, T, TOPK, xs.z, xs.y, st);
++    else if (ip586) exl3_expert_pairs(base_g / NEXP, d_tab, d_topk_ids, d_pairs, npairs, T, TOPK, xs.z, xs.y, st);
++    else {
++        ncx::set_expert_rows(T);
++        ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
++    }
+ }
+
+ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+@@ -1731,8 +1900,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+         ncx::launch_expert_prep(d_latent, T, xs, st);
+         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
+         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
+-            ncx::set_expert_rows(T);
+-            ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
++            if (ip609) fitq2_expert_pairs(l.moe_slot, d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, T, TOPK, xs.z, xs.y, st);
++            else if (ip586) exl3_expert_pairs(l.moe_slot, d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, T, TOPK, xs.z, xs.y, st);
++            else {
++                ncx::set_expert_rows(T);
++                ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
++            }
+         }
+         if (phase == 1) return;  // request only: the host waits for the ids in phase 3, after the mixer and the shared expert are queued
+         if (phase == 4) {  // speculative first half (ov path): the combine is queued as if no expert missed; the host checks the ids in phase 5 and only a layer with a miss repeats it
+@@ -2040,6 +2213,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+     qlin(d.wq, d_normed, T, d_dsa_q);
+     nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
+     nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
++    apply_bread(d.bread_k, d_normed, d_dsa_k, T, ATT_HD, H, st);
++    apply_bread(d.bread_v, d_normed, d_dsa_v, T, ATT_HD, H, st);
+     nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
+     nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
+     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+@@ -2130,7 +2305,11 @@ void Engine::forward(const int* ids, int T) {
+         tl_rec[li] = 1;
+     };
+     auto moe_tail = [&](Layer& l, bool fr_) {
+-        if (fr_) nc_rmsnorm_up_fused(d_zroute, ones768, l.up, d_routed_out, H, EPS, st);
++        if (ip586) {
++            nc_rmsnorm_bf16(d_zroute, l.expert_norm, d_znorm, T, LAT, EPS, st);
++            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
++            if (l.up_lora.a) ip586_lora_add<<<T, 256, 0, st>>>(l.up_lora, d_znorm, d_routed_out, H, LAT);
++        } else if (fr_) nc_rmsnorm_up_fused(d_zroute, ones768, l.up, d_routed_out, H, EPS, st);
+         else if (!(dbgp & 16)) {
+             nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
+             nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+@@ -2157,14 +2336,23 @@ void Engine::forward(const int* ids, int T) {
+             // sp-mega: with the shared expert running right behind the mixer (NCX_SH_EARLY) the layer-start warm-up of its weights (bit 1) hurts: the DRAM is busy with the w_in GEMV and the routed experts (PRO 6000: all steps on 201.5 tok/s with mode 3, 233.5 with mode 2)
+             const bool sh_will_early = sh_early_on && ov && !fuse_decode_ok(T);
+             if ((pfm & 1) && l.ffn == 2 && !sh_will_early) {
+-                ncx::launch_l2_prefetch(l.sh_w1.q, (size_t)l.sh_w1.N * l.sh_w1.K, d_pf_sink, pfb, stp);
+-                ncx::launch_l2_prefetch(l.sh_w2.q, (size_t)l.sh_w2.N * l.sh_w2.K, d_pf_sink, pfb, stp);
++                if (l.sh_w1.q) ncx::launch_l2_prefetch(l.sh_w1.q, (size_t)l.sh_w1.N * l.sh_w1.K, d_pf_sink, pfb, stp);
++                else if (l.sh_w1.pf_ptr) ncx::launch_l2_prefetch(l.sh_w1.pf_ptr, l.sh_w1.pf_bytes, d_pf_sink, pfb, stp);
++                if (l.sh_w2.q) ncx::launch_l2_prefetch(l.sh_w2.q, (size_t)l.sh_w2.N * l.sh_w2.K, d_pf_sink, pfb, stp);
++                else if (l.sh_w2.pf_ptr) ncx::launch_l2_prefetch(l.sh_w2.pf_ptr, l.sh_w2.pf_bytes, d_pf_sink, pfb, stp);
+             }
+             if ((pfm & 2) && li + 1 < L.size() && L[li + 1].mixer == 1) {
+-                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.q, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K, d_pf_sink, pfb, stp);
+-                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.sc, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K / 64 * 4, d_pf_sink, pfb, stp);
++                if (L[li + 1].gdp.w_in.q) {
++                    ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.q, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K, d_pf_sink, pfb, stp);
++                    ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.sc, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K / 64 * 4, d_pf_sink, pfb, stp);
++                } else if (L[li + 1].gdp.w_in.pf_ptr) {
++                    ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.pf_ptr, L[li + 1].gdp.w_in.pf_bytes, d_pf_sink, pfb, stp);
++                }
++            }
++            if ((pfm & 4) && li + 1 == L.size()) {
++                if (lm_head.q) ncx::launch_l2_prefetch(lm_head.q, (size_t)96 << 20, d_pf_sink, pfb, stp);
++                else if (lm_head.pf_ptr) ncx::launch_l2_prefetch(lm_head.pf_ptr, std::min(lm_head.pf_bytes, (size_t)96 << 20), d_pf_sink, pfb, stp);
+             }
+-            if ((pfm & 4) && li + 1 == L.size() && lm_head.q) ncx::launch_l2_prefetch(lm_head.q, (size_t)96 << 20, d_pf_sink, pfb, stp);
+             if ((pfm & 8) && li + 1 < L.size())  // the small matrices of the next layer (wo, router gate, down, up: < 8 MiB each)
+                 for (auto& r : L[li + 1].pf) if (r.second < ((size_t)8 << 20)) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pfb, stp);
+             if ((pfm & 16) && li + 1 < L.size())
+@@ -2228,6 +2416,10 @@ void Engine::forward(const int* ids, int T) {
+             if (peer) {
+                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
+                 peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
++            } else if (tier.full && ip586) {
++                if (ip609) fitq2_expert_pairs(l.moe_slot, d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, T * TOPK, T, TOPK, d_latent, xs.y, st);
++                else exl3_expert_pairs(l.moe_slot, d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, T * TOPK, T, TOPK, d_latent, xs.y, st);
++                ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+             } else if (tier.full) {
+                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
+                 if (!(dbg_skip & 1))
+@@ -2290,8 +2482,7 @@ void Engine::forward(const int* ids, int T) {
+                 if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
+                 hts(5);
+                 pmark("moe_experts");
+-                nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
+-                nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
++                moe_tail(l, false);
+                 pmark("moe_norm_up");
+             }
+             if (peer) {
+@@ -2574,7 +2765,11 @@ int main(int argc, char** argv) {
+     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
+     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
+     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
++        #if defined(STRATA_USE_HIP)
++        std::printf("strata-nemochonk %s (NemoChonk FITQ2, HIP)\n", NCX_VERSION);
++#else
+         std::printf("strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, CUDA)\n", NCX_VERSION);
++#endif
+         return 0;
+     }
+     int arg_start = 2;
+@@ -2593,8 +2788,8 @@ int main(int argc, char** argv) {
+ #if defined(STRATA_USE_HIP)
+     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
+ #endif
+-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
+-    bool info_kv = false;
++    std::string bread_path, model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
++    bool info_kv = false, s125 = false;
+     bool vision_gpu = false;
+     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
+     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
+@@ -2611,6 +2806,8 @@ int main(int argc, char** argv) {
+         else if (a == "--out") out = nx();
+         else if (a == "--teacher-dir") teacher_dir = nx();
+         else if (a == "--dmtp5") dmtp_path = nx();
++        else if (a == "--breadchonk") bread_path = nx();
++        else if (a == "--s125") { dmtp_path = nx(); s125 = true; }
+         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
+         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
+         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
+@@ -2664,6 +2861,9 @@ int main(int argc, char** argv) {
+     }
+     Engine e;
+     e.taps_dir = taps;
++    e.bread_path = bread_path;
++    e.allow_look = !no_look_arg;
++    e.allow_pred = !no_pred_arg;
+     e.cpu_threads = cpu_experts_arg;
+     e.prof = std::getenv("NCX_PROF") != nullptr;
+     g_prof_engine = &e;
+@@ -2693,8 +2893,19 @@ int main(int argc, char** argv) {
+         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
+         if (!vision_pack.empty() && vision_gpu) e.vision_gib_plan = 1.9;
+     }
+-    if (!dmtp_path.empty()) e.mtp_gib_plan = 1.25;
++    if (!dmtp_path.empty()) {
++        e.mtp_gib_plan = 1.25;
++        if (s125) {
++            std::ifstream sizing(dmtp_path, std::ios::binary | std::ios::ate);
++            if (sizing) e.mtp_gib_plan = std::max(1.25, double(sizing.tellg()) / 1073741824.0 + 0.25);
++        }
++    }
+     if (!e.load(model, ctx, tmax)) return 1;
++    const bool fitq2_target_only = e.ip609 && no_mtp_arg && !s125 && dmtp_path.empty() &&
++        (cmd == "bench" || cmd == "gen" || (cmd == "serve" && spec_arg == 0));
++    if (!fitq2_target_only && (s125 != e.ip586 || (s125 && dmtp_path.empty()))) {
++        std::fprintf(stderr, "EXL3/FITQ2 requires its matching --s125 head\n"); return 1;
++    }
+     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+     if (cmd == "serve") {
+         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
+diff --git a/engine/src/nemochonk/ncx/ncx_pack.cpp b/engine/src/nemochonk/ncx/ncx_pack.cpp
+index ada84e8..9bf99cb 100644
+--- a/engine/src/nemochonk/ncx/ncx_pack.cpp
++++ b/engine/src/nemochonk/ncx/ncx_pack.cpp
+@@ -27,6 +27,38 @@
+
+ namespace ncx {
+
++// Canonical names at the reader boundary. Keep the signed pack bytes unchanged.
++static std::string fitq2_name(std::string name, const std::string& fmt) {
++    if (name.starts_with("model.vision_") || name.starts_with("model.multi_modal_")) return name;
++    auto repl = [&](const std::string& a, const std::string& b) {
++        const auto i = name.find(a);
++        if (i != std::string::npos) name.replace(i, a.size(), b);
++    };
++    if (name == "model.embed_tokens.weight") return "tok_embeddings.weight";
++    if (name == "model.wide_residual_readout.read_logit") return "wide_residual_readout.read_logit";
++    if (name == "mtp_fc.weight") return "mtp_linear.weight";
++    if (name == "lm_head") return "output.weight";
++    if (fmt.starts_with("FITQ2_") && !name.ends_with(".weight")) name += ".weight";
++    repl(".writer.retention_logit", ".writer.discount.retention_logit");
++    repl(".ffn.shared_w", ".shared_experts.w");
++    if (name.find(".ffn.ffn.") == std::string::npos) repl(".ffn.w", ".ffn.ffn.w");
++    if (name.find(".mixer.") != std::string::npos) {
++        repl(".mixer.", ".attention.");
++        repl(".attention.indexer_", ".attention.indexer.");
++        repl(".attention.q_proj.", ".attention.wq.");
++        repl(".attention.k_proj.", ".attention.wk.");
++        repl(".attention.v_proj.", ".attention.wv.");
++        repl(".attention.o_proj.", ".attention.wo.");
++        repl(".attention.o_gate_proj.", ".attention.wo_gate.");
++        repl(".attention.beta_proj.", ".attention.w_beta.");
++        repl(".attention.decay_proj.", ".attention.w_decay.");
++        repl(".attention.conv1d.", ".attention.w_conv1d.");
++        repl(".attention.A_log", ".attention.decay.A_log");
++        repl(".attention.dt_bias", ".attention.decay.dt_bias");
++    }
++    return name;
++}
++
+ // ------------------------------- JSON -------------------------------
+ namespace {
+ struct P {
+@@ -324,6 +356,10 @@ bool Pack::open(const std::string& p, std::string& err) {
+             Tensor t;
+             if (const Json* v = j.get("name")) t.name = v->str;
+             if (const Json* v = j.get("format")) t.fmt = v->str;
++            if (const auto* f = manifest.get("ip609_fitq2"); f && f->b) {
++                t.name = fitq2_name(t.name, t.fmt);
++                if (index.count(t.name)) { err = "duplicate FITQ2 tensor " + t.name; return false; }
++            }
+             t.code = code_from_name(t.fmt);
+             if (const Json* v = j.get("shape")) for (auto& d : v->arr) t.shape.push_back(d.i64());
+             if (const Json* v = j.get("offset")) t.off = sec_off[1] + (uint64_t)v->i64();
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index acc5522..e240783 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -136,9 +136,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
+         q.cv.notify_all();
+     });
+-    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
++#if defined(STRATA_USE_HIP)
++    const char* backend_name = "hip";
++#else
++    const char* backend_name = "cuda";
++#endif
++    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=%s gpus=1 blocks=%d vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
+-                VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
++                backend_name, (int)e.L.size(), VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+                 (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
+     std::printf("READY %d stop\n", e.max_ctx);
+     std::fflush(stdout);
+@@ -240,6 +245,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
+             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+             std::vector<uint16_t> all;
++            std::vector<std::pair<int, int>> grids;
+             size_t total = 0;
+             bool bad = false;
+             for (auto& pth : image_paths) {
+@@ -252,13 +258,33 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                     bad = true;
+                     break;
+                 }
++                grids.emplace_back(gh, gw);
+                 total += (size_t)gh * (size_t)gw;
+                 all.insert(all.end(), emb.begin(), emb.end());
+             }
+             if (bad) { std::fflush(stdout); continue; }
+             size_t n10 = 0;
+             for (int t : ids) n10 += (t == 10);
++            if (n10 == grids.size()) {
++                std::vector<int> expanded;
++                expanded.reserve(ids.size() + total + grids.size() * 64);
++                size_t k = 0;
++                std::vector<int> img_ids, emb_row;
++                for (int t : ids) {
++                    if (t == 10 && k < grids.size()) {
++                        ncx_vision_image_tokens(grids[k].first, grids[k].second, img_ids, emb_row);
++                        expanded.insert(expanded.end(), img_ids.begin(), img_ids.end());
++                        ++k;
++                    } else {
++                        expanded.push_back(t);
++                    }
++                }
++                ids.swap(expanded);
++                n10 = 0;
++                for (int t : ids) n10 += (t == 10);
++            }
+             if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
++            if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+             e.img_emb.swap(all);
+             e.img_count = total;
+             e.img_next = 0;
+@@ -347,14 +373,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         int next = pick();
+         int gen_cnt = 0;
+         const char* finish = "length";
++        const uint64_t dh = e.tier.hits, dm = e.tier.misses, db = e.tier.fetch_bytes, ds = e.tier.ssd_reads;
+         const double tg0 = now_s();
+-        unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
++        unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0, mtp_drafted = 0, mtp_accepted = 0;
+         // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
+         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
+         if (temp <= 0.f && g_serve_spec) {
+             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
+             if (!sp) sp = new Spec2(e);
+             Spec2& S = *sp;
++            S.cfg.use_look = e.allow_look;
++            S.cfg.use_pred = e.allow_pred;
+             S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
+             S.cfg.rho0 = e.acfg.spec_rho0;
+             S.cfg.max_t = e.acfg.spec_max_t;
+@@ -398,6 +427,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
+             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
+             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
++            mtp_drafted = S.st.drafted[2]; mtp_accepted = S.st.accepted[2];
+             next = -1;
+             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
+         }
+@@ -414,13 +444,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             next = pick();
+         }
+         const double tg_ms = (now_s() - tg0) * 1000.0;
++        if (e.ip609 && std::getenv("NCX_FITQ2_STATS"))
++            std::printf("ROUTING %llu %llu %llu %llu %llu %llu\n",
++                (unsigned long long)(e.tier.hits - dh), (unsigned long long)(e.tier.misses - dm),
++                (unsigned long long)(e.tier.fetch_bytes - db), (unsigned long long)(e.tier.ssd_reads - ds),
++                (unsigned long long)look_drafted, (unsigned long long)look_accepted);
+         add_ckpt();  // end of generation (covers the prompt and every token fed back)
+         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
+         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
+-        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, (unsigned long long)(e.tier.hits - h0),
++        std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused, (unsigned long long)(e.tier.hits - h0),
+                     (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0), pred_drafted, pred_accepted);
+-        if (look_drafted || pred_drafted)
+-            std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
++        if (look_drafted || pred_drafted || mtp_drafted)
++            std::fprintf(stderr, "[ncx] spec: mtp %llu/%llu accepted, pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", mtp_accepted, mtp_drafted, pred_accepted, pred_drafted, look_accepted, look_drafted,
+                          gen_cnt, tg_ms);
+         std::fflush(stdout);
+     }
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+index 0ead839..af92dc2 100644
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -271,6 +271,28 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N) {
+ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, float& p1_out) {
+     Engine::Mtp& m = e.mtp;
+     const int EOS = 2;
++    if (e.ip586) {
++        static const int max_d = std::getenv("NCX_S125_DEPTH") ? std::max(1, std::min(3, std::atoi(std::getenv("NCX_S125_DEPTH")))) : 3;
++        static const float pcut = std::getenv("NCX_S125_PCUT") ? (float)std::atof(std::getenv("NCX_S125_PCUT")) : 0.35f;
++        int token = y_cur;
++        const int start = m.mpos;
++        const int lim = std::min(std::max(0, rem - 1), max_d);
++        for (int i = 0; i < lim && m.mpos < e.max_ctx; ++i) {
++            e.mtp_forward(&token, i == 0 ? m.h_prev : m.out, 1, nullptr, true);
++            e.qlin_f32(e.lm_head, m.out, 1, m.d_lg);
++            ncx::launch_top8_softmax(m.d_lg, 1, VOCAB, m.d_tp, m.d_tv, m.d_pm, e.st);
++            CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 4, cudaMemcpyDeviceToHost, e.st));
++            CK(cudaMemcpyAsync(m.h_pm, m.d_pm, 4, cudaMemcpyDeviceToHost, e.st));
++            CK(cudaStreamSynchronize(e.st));
++            const float p_cur = m.h_pm[0];
++            if (i == 0) p1_out = p_cur;
++            token = m.h_tp[0];
++            chain.push_back(token);
++            if (token == EOS || p_cur < pcut) break;
++        }
++        m.mpos = start + 1;
++        return;
++    }
+     e.mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
+     nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 1, 32768, H, e.st);
+     ncx::launch_top8_softmax(m.d_lg, 1, 32768, m.d_tp, m.d_tv, m.d_pm, e.st);
