@@ -613,10 +613,10 @@ index b34820e..d3eb378 100644
      qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
 diff --git a/engine/src/nemochonk/ncx/ncx_exl3_load.inc b/engine/src/nemochonk/ncx/ncx_exl3_load.inc
 new file mode 100644
-index 0000000..c12dce4
+index 0000000..56809bf
 --- /dev/null
 +++ b/engine/src/nemochonk/ncx/ncx_exl3_load.inc
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,205 @@
 +// EXL3 v2: Keep QLin EXL3 trunk & lm_head compressed in VRAM (on-the-fly mul1 MMA),
 +// decode small non-QLin projections once, load empirical routing prior, and use Strata's
 +// native dynamic LRU VRAM expert pool.
@@ -736,7 +736,8 @@ index 0000000..c12dce4
 +
 +IP586Lora load_lora(const std::string& stem, int n, int k) {
 +    IP586Lora pair{};
-+    if (!ip586 || !tensor(stem + ".lora_A.weight")) return pair;
++    // The test uses the base quant. The optional BreadChonk path is independent.
++    if (ip609 || !ip586 || !tensor(stem + ".lora_A.weight")) return pair;
 +    pair.a = up_bf16(stem + ".lora_A.weight", 3, k);
 +    pair.b = up_bf16(stem + ".lora_B.weight", n, 3);
 +    ++lora_count;
@@ -1553,7 +1554,7 @@ index ada84e8..9bf99cb 100644
              if (const Json* v = j.get("shape")) for (auto& d : v->arr) t.shape.push_back(d.i64());
              if (const Json* v = j.get("offset")) t.off = sec_off[1] + (uint64_t)v->i64();
 diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
-index acc5522..e240783 100644
+index acc5522..3e7b317 100644
 --- a/engine/src/nemochonk/ncx/ncx_serve.inc
 +++ b/engine/src/nemochonk/ncx/ncx_serve.inc
 @@ -136,9 +136,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
@@ -1615,17 +1616,37 @@ index acc5522..e240783 100644
              e.img_emb.swap(all);
              e.img_count = total;
              e.img_next = 0;
-@@ -347,14 +373,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -339,7 +365,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             continue;
+         }
+         // ---- decode ----
++        // A matched-quality request uses full-vocabulary target draws, including
++        // while verifying draft rows. The timing prompt keeps plain greedy decoding.
++        const bool quality = temp == 1.f && top_p == 1.f && min_p == 0.005f && top_k == -1;
++        if (quality && (e.lora_count || !e.ip609 || e.allow_look || e.allow_pred)) {
++            std::fprintf(stderr, "Quality requests require clean FITQ2 weights without lookup or predicted drafts.\n");
++            return 2;
++        }
++        PairedSampler paired{rng};
+         auto pick = [&]() -> int {
++            if (quality) return paired.draw(e, 0);
+             if (temp <= 0.f) return e.argmax_row0();
+             CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+             return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+@@ -347,14 +382,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
          int next = pick();
          int gen_cnt = 0;
          const char* finish = "length";
 +        const uint64_t dh = e.tier.hits, dm = e.tier.misses, db = e.tier.fetch_bytes, ds = e.tier.ssd_reads;
          const double tg0 = now_s();
 -        unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
+-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
+-        // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
+-        if (temp <= 0.f && g_serve_spec) {
 +        unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0, mtp_drafted = 0, mtp_accepted = 0;
-         // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
-         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-         if (temp <= 0.f && g_serve_spec) {
++        // The quality preset verifies only proposals from the matching MTP head.
++        // Timing comparisons use the existing greedy path.
++        if ((quality || temp <= 0.f) && g_serve_spec) {
              static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
              if (!sp) sp = new Spec2(e);
              Spec2& S = *sp;
@@ -1634,7 +1655,16 @@ index acc5522..e240783 100644
              S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
              S.cfg.rho0 = e.acfg.spec_rho0;
              S.cfg.max_t = e.acfg.spec_max_t;
-@@ -398,6 +427,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -385,7 +423,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                 if (stop_req()) { finish = "stopped"; break; }
+                 S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
+                 bool stop = false;
+-                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
++                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop, quality ? &paired : nullptr);
+                 live.push_back(y);  // y was fed
+                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
+                 for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }
+@@ -398,6 +436,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
              if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
              pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
              look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
@@ -1642,9 +1672,17 @@ index acc5522..e240783 100644
              next = -1;
              if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
          }
-@@ -414,13 +444,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+@@ -413,14 +452,26 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             e.logits(0, 1);
              next = pick();
          }
++        if (quality) {
++            if (paired.emitted != gen_cnt) {
++                std::fprintf(stderr, "Sampled token count differs from committed output.\n");
++                return 2;
++            }
++            std::printf("PAIRED %d %d\n", paired.emitted, int(paired.forced));
++        }
          const double tg_ms = (now_s() - tg0) * 1000.0;
 +        if (e.ip609 && std::getenv("NCX_FITQ2_STATS"))
 +            std::printf("ROUTING %llu %llu %llu %llu %llu %llu\n",
@@ -1665,7 +1703,7 @@ index acc5522..e240783 100644
          std::fflush(stdout);
      }
 diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
-index 0ead839..af92dc2 100644
+index 0ead839..3fe8fd9 100644
 --- a/engine/src/nemochonk/ncx/ncx_spec2.inc
 +++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
 @@ -271,6 +271,28 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N) {
@@ -1697,3 +1735,103 @@ index 0ead839..af92dc2 100644
      e.mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
      nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 1, 32768, H, e.st);
      ncx::launch_top8_softmax(m.d_lg, 1, 32768, m.d_tp, m.d_tv, m.d_pm, e.st);
+@@ -354,7 +376,49 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
+
+ // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
+ // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
+-static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop) {
++// Mistral 5 sampling at temperature 1, top-p 1 and min-p 0.005 for single-request
++// benchmark runs only. Each draw uses the target logits, even when a draft is offered.
++// A matching guess reuses that verified prefix. No random draws are spent on rejected rows.
++struct PairedSampler {
++    std::mt19937_64& rng;
++    std::vector<float> logits = std::vector<float>(VOCAB);
++    int emitted = 0;
++    bool thinking = false;
++    bool forced = false;
++
++    int draw(Engine& e, int row) {
++        if (thinking && emitted >= 1024) {
++            thinking = false;
++            forced = true;
++            ++emitted;
++            return 35; // close thinking, charged to the same output budget
++        }
++        CK(cudaStreamSynchronize(e.st));
++        CK(cudaMemcpy(logits.data(), e.d_logits + size_t(row) * VOCAB,
++                      VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
++        const double mx = *std::max_element(logits.begin(), logits.end());
++        const double floor = mx + std::log(double(0.005f));
++        double total = 0;
++        int last = -1;
++        for (int i = 0; i < VOCAB; ++i) {
++            if (logits[i] >= floor) { total += std::exp(logits[i] - mx); last = i; }
++        }
++        if (last < 0 || !std::isfinite(total)) std::abort();
++        double remain = std::uniform_real_distribution<double>(0., total)(rng);
++        int next = last;
++        for (int i = 0; i < VOCAB; ++i) {
++            if (logits[i] < floor) continue;
++            remain -= std::exp(logits[i] - mx);
++            if (remain <= 0.) { next = i; break; }
++        }
++        if (next == 34) thinking = true;
++        if (next == 35) thinking = false;
++        ++emitted;
++        return next;
++    }
++};
++
++static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop, PairedSampler* paired = nullptr) {
+     Engine& e = S.e;
+     Engine::Mtp& m = e.mtp;
+     const int EOS = 2;
+@@ -367,7 +431,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+     ++S.tick;
+     const double td0 = now_s();
+     Spec2::Cand c;
+-    const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
++    const bool calibrating = !paired && S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
+     if (!calibrating && budget > 1) c = S.cand_pred(plain_rate);
+     if (!calibrating && budget > 1 && c.src < 0) c = S.cand_look(plain_rate);
+     std::vector<int> chain;
+@@ -379,7 +443,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+         bin = c.bin;
+     } else if (have_mtp && !calibrating && budget > 1) {
+         ++S.since_mtp;
+-        if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
++        if (paired || S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
+             S.since_mtp = 0;
+             std::vector<int> ch;
+             float p1 = 0;
+@@ -398,7 +462,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+                 const double r = E / S.cost(k + 1);
+                 if (r > best) { best = r; k_best = k; }
+             }
+-            if (k_best > 0 && best > plain_rate * (1.0 + S.cfg.mtp_margin)) { chain.assign(ch.begin(), ch.begin() + k_best); src = 2; }
++            if (paired) { chain = ch; src = 2; }
++            else if (k_best > 0 && best > plain_rate * (1.0 + S.cfg.mtp_margin)) { chain.assign(ch.begin(), ch.begin() + k_best); src = 2; }
+         }
+     }
+     if (have_mtp && !mtp_cell_done) {  // keep the MTP cache in step even when no MTP draft is made this cycle (K/V only)
+@@ -417,13 +482,18 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
+     if (K == 0) {
+         e.forward(vt.data(), 1);
+         e.logits(0, 1);
+-        am[0] = e.argmax_row0();
++        am[0] = paired ? paired->draw(e, 0) : e.argmax_row0();
+     } else {
+         e.record_hist = true;
+         e.forward(vt.data(), K + 1);
+         e.record_hist = false;
+         e.logits(0, K + 1);
+-        e.argmax_rows(K + 1, am);
++        if (paired) {
++            for (int j = 0; j <= K; ++j) {
++                am[j] = paired->draw(e, j);
++                if (j == K || am[j] == EOS || am[j] != chain[j]) break;
++            }
++        } else e.argmax_rows(K + 1, am);
+     }
+     int n_acc = 0;
+     while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;

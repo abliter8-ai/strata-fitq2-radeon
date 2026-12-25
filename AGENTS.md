@@ -13,15 +13,19 @@ Find the fastest configuration that gives useful, correct answers on this machin
 
 ## Run the comparison
 
-Use `GPU_ARCH=gfx1100 ./compare.sh --breadchonk` on the XTX or `GPU_ARCH=gfx1030 ./compare.sh --breadchonk` on the 6800. Omit `--breadchonk` for base-only work. The wrapper builds the engine, verifies the weights and runs the test in order. A successful build, model load or numerical check alone is incomplete. Read `results/compare-*/summary.md`, `settings.json`, the answers and each engine log. The 8060S simulation flag is for the test host only.
+Use `GPU_ARCH=gfx1100 ./compare.sh --quality 101` on the XTX or `GPU_ARCH=gfx1030 ./compare.sh --quality 101` on the 6800. This verifies the GPU and downloads, builds Strata and runs both tiers. Repeat with seeds 202 and 303. Run the initial pass without BreadChonk. Use `--breadchonk` for the optional paired adapter comparison. Keep the 780M out of the model.
 
-## Establish a fair baseline
+Require zero rank-3 projections on every run. Use the same high-effort prompt IDs, temperature 1, top-p 1, min-p 0.005, disabled top-k, neutral penalties, 1,024 thinking tokens within 2,048 total output tokens and two draft positions. Check actual draft counts. Never treat a matched seed across different runtimes as identical random draws.
 
-1. Read the README. Run the HIP numerical and pinned refill checks before loading weights.
-2. Use the pinned Strata source and this checkout. Record both revisions. Check the build contains the target architecture. Run only one model at a time with the same prompts, token IDs, greedy sampling, output limit and 131,072-token context. Record cold model load separately from prompt processing. Use fresh prompts or disable prefix reuse. Disclose cached tokens.
+Read `results/compare-*/summary.md`, `settings.json`, the answers and each engine log. Report the 36 short questions and 12 applied problems separately. Inspect explanations, especially where the first line disagrees with the text. Count forced closes, empty answers and truncations. Report exact agreement, majority results across seeds, and examples of substantive differences. The published 3.15 versus 3.16 results do not score 1.90. The 8060S simulation flag is for the test host only.
+
+## Measure performance separately
+
+1. Use `GPU_ARCH=gfx1100 ./compare.sh` for the default timing run or select `gfx1030` for the 6800. The five scored prompts have thinking enabled. Only the longer timing prompt uses greedy decoding with thinking closed.
+2. Use the pinned Strata source and this checkout. Record both revisions. Check the build contains the target architecture. Run only one model at a time with the same timing prompt IDs, greedy sampling, output limit and 131,072-token context. Record cold model load separately from prompt processing. Use fresh prompts or disable prefix reuse. Disclose cached tokens.
 3. Start with one unmodified run of each tier and no speculative decoding. Verify coherent text, exact arithmetic, valid JSON and complete answers. Record visible answers, generated token count, first-token latency, prefill and decode rates separately. A short exact answer is a quality check. Use the longer generation for speed.
 4. For each tier compare plain decoding with the matching s125 head at depths 1 and 2. Check that the engine actually drafted tokens. Report accepted / attempted, end-to-end speed, and first divergence from the plain greedy token IDs. Count lookup and predicted-output hits separately. Never infer speedup just from acceptance. If output differs, investigate before recommending MTP.
-5. If BreadChonk is requested, rerun the same two tiers with the pinned rank-32 adapter. Check the engine reports 88/88 targets. Hold the built-in rank-3 residual constant. Do not apply it to a premerged loaf. Compare answers and time to a correct answer against each tier's own baseline. A change to the text is expected. Fewer tokens help only when the answer remains correct.
+5. If BreadChonk is requested, rerun the same two tiers with the pinned rank-32 adapter. Check the engine reports 88/88 targets. Confirm zero rank-3 projections on both sides. Do not apply it to a premerged loaf. Compare answers and time to a correct answer against each tier's own baseline. A change to the text is expected. Fewer tokens help only when the answer remains correct.
 6. Distinguish the allocated context from the prompt length. Rerun the best candidates at `--context 262144 --prompt-tokens 8192`. On 16 GB compare `--context 65536` as well. Check how many hot experts the change displaced and the effect on transfer and first-token time. Do not claim full-window recall from a short prompt.
 7. Confirm the top two configurations with at least three comparable warm runs in alternating order. Report the median and range, with separate measurements for a short request and a longer prompt. If the first two runs disagree, check competing activity, clock changes and cache state before interpreting the difference.
 
@@ -34,4 +38,4 @@ Use `GPU_ARCH=gfx1100 ./compare.sh --breadchonk` on the XTX or `GPU_ARCH=gfx1030
 
 ## Report
 
-Lead with the recommended size and settings for this exact host and the reason. Include a table by tier, adapter, draft depth, quality, first-token time, prefill, decode, acceptance, cache hit rate, transferred bytes, disk reads and RAM/VRAM. Mark untested cases and explain failures. Separate measured results from estimates. Include commands, revisions, checksums, result directory and a minimal reproduction for any fault. Do not post raw logs or answers automatically.
+Lead with the recommended size and settings for this exact host and the reason. Keep the quality comparison separate from throughput. Include a table by tier, adapter, draft depth, quality, first-token time, prefill, decode, acceptance, cache hit rate, transferred bytes, disk reads and RAM/VRAM. Mark untested cases and explain failures. Separate measured results from estimates. Include commands, revisions, checksums, result directory and a minimal reproduction for any fault. Do not post raw logs or answers automatically.
