@@ -1,28 +1,28 @@
 {
   "1.9bpw/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw.strata": {
     "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-STRATA",
-    "revision": "dd925ecccda5666750ea0736936abeaaabb4750d",
+    "revision": "9d4fdd2858a14f1b79279082b125f49a1aa98dee",
     "file": "Mistral5-Nemochonk-Nano-FITQ2-1.9bpw.strata",
     "size": 26309402624,
     "sha256": "fe38ab2389ec689bd13c676d784db2e777ce7516032b863af14a39c76d47926f"
   },
   "1.9bpw/s125.strata": {
     "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-STRATA",
-    "revision": "dd925ecccda5666750ea0736936abeaaabb4750d",
+    "revision": "9d4fdd2858a14f1b79279082b125f49a1aa98dee",
     "file": "s125.strata",
     "size": 882741248,
     "sha256": "3b307897943b386ec759bdb42173e443d60fc9a0dc2a27c47c4a90370fb9c945"
   },
   "3.15bpw/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw.strata": {
     "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-STRATA",
-    "revision": "b8f9b0cac87a5b79584a17c15909a656229e8203",
+    "revision": "89bfbb2c6cba219627651a0bd370f9272bc2b0d9",
     "file": "Mistral5-Nemochonk-Nano-FITQ2-3.15bpw.strata",
     "size": 40973213696,
     "sha256": "848fc889b4f04c318b55c8229038d6048b3f409b3378a08f7a4964e6c55f5917"
   },
   "3.15bpw/s125.strata": {
     "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-STRATA",
-    "revision": "b8f9b0cac87a5b79584a17c15909a656229e8203",
+    "revision": "89bfbb2c6cba219627651a0bd370f9272bc2b0d9",
     "file": "s125.strata",
     "size": 1386057728,
     "sha256": "0503739bb8754c82a8fc41e923312d8b8e4f283644a03acc8faaf300d7e42805"

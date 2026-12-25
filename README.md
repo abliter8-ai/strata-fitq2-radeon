@@ -7,7 +7,7 @@
 **Compare two real Strata checkpoints on a 24 GB RX 7900 XTX or a 16 GB RX 6800. Test optional BreadChonk and s125 speculative decoding with the same prompts.**
 
 <img src="https://img.shields.io/badge/Linux-HIP-FF093A?style=flat-square" alt="Linux HIP" />
-<img src="https://img.shields.io/badge/weights-public%20preview-FF093A?style=flat-square" alt="Public preview weights" />
+<img src="https://img.shields.io/badge/weights-public%20release-FF093A?style=flat-square" alt="Public release weights" />
 
 </div>
 
@@ -18,7 +18,7 @@
 
 **Start with 3.15 bpw and 128K context on a 24 GB card.** Compare it with 1.90 bpw to see how much expert traffic the smaller weights save on your machine. On a 16 GB card, start with 1.90. Both use a single GPU with system RAM for the experts that do not fit. On an external GPU, transfer speed and the cache hit rate matter as much as the card's local memory bandwidth.
 
-The 3.15 checkpoint had **0.00406 median KLD** against the original model on a held-out response trace. The 1.90 checkpoint scored **0.02572** on that same trace. Lower means closer to the original token probabilities. Both are preview weights. **Strata runs the model directly, without kittyCart or retrieval.** The separate Basalt + kittyCart evaluation tests that combination and does not score this runner.
+The 3.15 checkpoint had **0.00406 median KLD** against the original model on a held-out response trace. The 1.90 checkpoint scored **0.02572** on that same trace. Lower means closer to the original token probabilities. Both sizes are public releases. The original preview weights have the same checksums, so existing downloads can be reused. **Strata runs the model directly, without kittyCart or retrieval.** The separate Basalt + kittyCart evaluation tests that combination and does not score this runner.
 
 <a name="quickstart"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/quickstart.png" alt="How to start" height="58">
