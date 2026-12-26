@@ -1,4 +1,6 @@
-# Radeon comparison instructions
+# Working on Strata for Radeon
+
+Read [the README](./README.md) and [the measured results](./docs/abliter8/repo.json) first. The record applies to revision bccc7c17dac69eb4a902ed5934317d5fba2ef143. The comparison instructions below are the project's own. Follow them for any run on a Radeon.
 
 ## Goal
 
@@ -39,3 +41,20 @@ Read `results/compare-*/summary.md`, `settings.json`, the answers and each engin
 ## Report
 
 Lead with the recommended size and settings for this exact host and the reason. Keep the quality comparison separate from throughput. Include a table by tier, adapter, draft depth, quality, first-token time, prefill, decode, acceptance, cache hit rate, transferred bytes, disk reads and RAM/VRAM. Mark untested cases and explain failures. Separate measured results from estimates. Include commands, revisions, checksums, result directory and a minimal reproduction for any fault. Do not post raw logs or answers automatically.
+
+## Model and runtime work
+
+A successful load is the baseline. Match the exact device, workload, required features, input length, reply reserve and concurrency to the engine and weight format. Count shared memory once. Check revisions, hashes, tokenizer, draft heads and licence terms before downloading.
+
+- Reproduce benchmark controls for comparisons. For normal use, verify the release card’s sampling, stopping rules, chat template and actual server behaviour. Keep supported tools, reasoning, audio and vision available. Test each through the intended interface.
+- Evaluate credible hardware-specific engines alongside general runtimes. Separate engine gains from changes in quantisation. If a kernel is missing, identify the operation, shape, type, dispatch and build target. Check flags, drivers and upstream patches. When in scope, build or tune it, verify dispatch and compare correctness and speed to a reference.
+- Inspect cache and recurrent state layout. Reserve working buffers, other requests and headroom. Test Q8 or FP8 cache against a reference where viable. Separate allocated capacity, actual input and tested recall. A short launch test sets no context ceiling.
+- For mixtures of experts, measure routing during prompt processing and generation before fixing placement. Check how many fit, transfers, hit rates, stalls and contention. Consider CPU, GPU and NPU splits including their transfer costs.
+- Compare plain decoding with supported multi-token prediction (MTP) and compatible draft heads such as DFlash or DSpark. Inspect the checkpoint, conversion and tokenizer first. Record acceptance, output agreement, memory and end-to-end speed.
+- Repeat close results. Retest the best combination with required features together. Report time to first token, prompt and generation rates separately, peak memory, useful context and quality. For concurrent users, include queueing and latency per user alongside aggregate throughput.
+
+## Hand off
+
+**What useful capability or performance did we leave on the table, and what evidence justifies that choice?**
+
+Give the user measured alternatives for speed, concurrency, capability and efficiency. Explain quality costs and let them decide before accepting a loss. Report exact commands, failed checks and the remaining uncertainty.

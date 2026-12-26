@@ -1,0 +1,281 @@
+{
+  "repo": "abliter8-ai/strata-fitq2-radeon",
+  "title": "Strata for Radeon",
+  "description": "Run NemoChonk Nano 95B on AMD Radeon. Compare download size, speed and accuracy.",
+  "revision": "bccc7c17dac69eb4a902ed5934317d5fba2ef143",
+  "reviewed_on": "2026-12-26",
+  "support": [
+    {
+      "system": "RX 7900 XTX · 24 GB",
+      "status": "Measured",
+      "detail": "Physical GPU. Community results below.",
+      "source": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L105-L132"
+    },
+    {
+      "system": "Radeon 8060S · Strix Halo",
+      "status": "Measured",
+      "detail": "Shared memory with a GPU cap. See its separate results.",
+      "source": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L91-L104"
+    },
+    {
+      "system": "RX 6800 · 16 GB",
+      "status": "Target",
+      "detail": "Physical testing pending at this revision.",
+      "source": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L128-L132"
+    }
+  ],
+  "overview": [
+    {
+      "label": "Source",
+      "url": "https://github.com/abliter8-ai/strata-fitq2-radeon/tree/bccc7c17dac69eb4a902ed5934317d5fba2ef143",
+      "icon": "tool.github"
+    },
+    {
+      "label": "1.90 bpw",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-STRATA/tree/9d4fdd2858a14f1b79279082b125f49a1aa98dee",
+      "icon": "tool.huggingface"
+    },
+    {
+      "label": "3.15 bpw",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-STRATA/tree/89bfbb2c6cba219627651a0bd370f9272bc2b0d9",
+      "icon": "tool.huggingface"
+    }
+  ],
+  "resources": [
+    {
+      "icon": "file.py",
+      "label": "Expert coverage calculator",
+      "url": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/profiles/coverage.py",
+      "detail": "Replay the published routing counts without model weights."
+    },
+    {
+      "icon": "file.code",
+      "label": "Build script",
+      "url": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/build.sh",
+      "detail": "Builds the specific Strata revision and applies the reader patch automatically."
+    },
+    {
+      "icon": "tool.links",
+      "label": "Upstream Strata",
+      "url": "https://github.com/abliter8-ai/Strata/tree/1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2",
+      "detail": "Inspect the engine version used here."
+    },
+    {
+      "icon": "file.code",
+      "label": "FITQ2 reader patch",
+      "url": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/engine/fitq2.patch",
+      "detail": "Adds support for the compressed files. Avoid applying it twice."
+    },
+    {
+      "icon": "platform.amd",
+      "label": "Radeon HIP kernels",
+      "url": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/src/strata_fitq2_kernels.cuh",
+      "detail": "Inspect the GPU code that operates on the compressed weights."
+    },
+    {
+      "icon": "file.dat",
+      "label": "Weight manifest",
+      "url": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/weights.json",
+      "detail": "Verify the expected files, revisions, sizes and checksums."
+    },
+    {
+      "icon": "file.code",
+      "label": "Question set",
+      "url": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/quality.json",
+      "detail": "Review the prompts and scoring before interpreting the result."
+    }
+  ],
+  "licence": "The [Strata headers](https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/STRATA-LICENSE.txt) retain their MIT notice. The [portable decoder](https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/src/fitq2_swar.h#L1) identifies Apache-2.0. These notices cover their respective components. Check [the source notices](https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L175-L180) and the [Mistral model terms](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) before redistribution.",
+  "checks": [
+    {
+      "title": "Try it without downloading a model",
+      "requires": "With Git and Python 3, you can replay recorded expert selections without a GPU. An expert is a part of the model that handles some tokens. These commands ask how many past selections a 16 GiB cache could cover.",
+      "command": "git clone https://github.com/abliter8-ai/strata-fitq2-radeon.git\ncd strata-fitq2-radeon\ngit checkout --detach bccc7c17dac69eb4a902ed5934317d5fba2ef143\npython3 profiles/coverage.py 16 --tier 1.90\npython3 profiles/coverage.py 16 --tier 3.15",
+      "expected": "Look for `frequency_per_byte.selection_pct`. With 16 GiB set aside **just for experts**, the estimates are 97.59% and 78.43%, respectively. Actual hit rates depend on your prompts. Leave additional space for context, buffers and other weights.",
+      "source": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L160-L164",
+      "status": "Run on 2026-12-26 at this revision with Python 3 and no GPU. Both figures reproduced."
+    },
+    {
+      "title": "Run the comparison on an RX 7900 XTX",
+      "requires": "From the checkout above, use Linux with working ROCm, HIP development tools, hipBLAS, rocBLAS, CMake 3.24+, Ninja, C++20, Git, Python 3 and curl. Allow **65 GiB of disk plus build space**. This command builds the patched engine, downloads and verifies both packs, then runs the 48 questions in sequence.",
+      "command": "GPU_ARCH=gfx1100 ./compare.sh --quality 101",
+      "expected": "Confirm `gfx1100` and `PEFT rank 3 on 0 projections` in the logs. Open `results/compare-*/summary.md` and the adjacent JSON. The suggested seed is 101. The community report does not specify its seed. A successful launch alone tells you little about answer quality.",
+      "source": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L26-L48",
+      "status": "Source documented. No new hardware run."
+    }
+  ],
+  "version": 2,
+  "purpose": "A 95 billion parameter model sounds like a poor fit for a 24 GB graphics card. But it only uses about 7 billion parameters for each token. Strata keeps the parts it uses most often on the GPU and fetches the rest from system RAM as needed.",
+  "limitations": "These tests cover text. The main files include vision weights, but this run did not test images. Measure long prompts separately. A configured window tells you how much space was reserved. It cannot establish how well the model recalls a fact at the end of a book.",
+  "hero": {
+    "display": "STRATA",
+    "provider_icon": "model.mistral",
+    "platform_icon": "platform.amd",
+    "platform": "AMD Radeon  /  Linux",
+    "subtitle": "NemoChonk Nano 95B  /  FITQ2",
+    "expert_count": 512,
+    "experts_per_token": 10,
+    "source": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "alt": "Strata on AMD Radeon. Ten of 512 experts are selected for each token in one specialist layer. The positions are illustrative."
+  },
+  "charts": {
+    "tasks": {
+      "type": "tasks",
+      "title": "Task results",
+      "caption": "1.90 bpw · Uniform 4K · Radeon 8060S · Strix Halo",
+      "alt": "34 of 40 correct on this set. Coding had the most misses.",
+      "method": "The 1.90 bpw pack answered 40 questions on a Radeon 8060S with 128 GB of shared memory. The test gave no worked examples and used temperature zero.",
+      "source": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-STRATA/blob/3197dfc3ba4654049cf42ebc278b63be8a3051e0/README.md#L122-L143",
+      "source_label": "Question sets and results",
+      "takeaway": "Five of the six misses were on coding questions. Try your own code before choosing this version for an agent. Ten questions per category make this a small sample.",
+      "per_category": 10,
+      "rows": [
+        {
+          "label": "Following instructions and using tools (IFEval + Tool)",
+          "short": "Instructions and tools",
+          "score": 10
+        },
+        {
+          "label": "Science and technical knowledge (MMLU-Pro STEM)",
+          "short": "Technical knowledge",
+          "score": 10
+        },
+        {
+          "label": "Maths (MATH-500)",
+          "short": "Maths",
+          "score": 9
+        },
+        {
+          "label": "Coding (LiveCodeBench v6)",
+          "short": "Coding",
+          "score": 5
+        }
+      ]
+    },
+    "scatter": {
+      "type": "scatter",
+      "title": "File size and fidelity",
+      "caption": "NemoChonk Nano 95B · Strata FITQ2 · Same response trace",
+      "alt": "The smaller 24.50 GiB file diverged more from the original model. The 38.16 GiB file preserved token probabilities more closely.",
+      "source": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L21",
+      "size_source": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L134-L143",
+      "method": "Main file sizes from the Strata Radeon repository paired with its published median divergence on the same response trace. KLD measures how far token probabilities moved from the reference. It cannot tell you how many questions the model answered correctly.",
+      "takeaway": "The 1.90 bpw file saves 13.66 GiB. The larger 3.15 bpw file stays closer to the original token probabilities on this trace. Test both on tasks that matter to you.",
+      "statistic": "median",
+      "rows": [
+        {
+          "label": "1.90 bpw",
+          "size_gib": 24.5,
+          "kld": 0.02572
+        },
+        {
+          "label": "3.15 bpw",
+          "size_gib": 38.16,
+          "kld": 0.00406
+        }
+      ]
+    }
+  },
+  "separate_community_run": {
+    "title": "One Radeon, two sizes",
+    "device": "RX 7900 XTX  ·  24 GB",
+    "labels": [
+      "1.90 bpw",
+      "3.15 bpw"
+    ],
+    "credit": "A 5G Tower",
+    "source": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L105-L132",
+    "setup": "A 5G Tower tested both clean Strata packs on one physical RX 7900 XTX with 24 GB of VRAM. Each run used 48 text questions and a 1,024-token thinking limit.",
+    "metrics": [
+      {
+        "label": "Writing speed",
+        "unit": "tok/s",
+        "places": 0,
+        "values": [
+          73,
+          49
+        ],
+        "better": "higher",
+        "plot": true
+      },
+      {
+        "label": "First word",
+        "unit": "s",
+        "places": 2,
+        "values": [
+          0.88,
+          1.79
+        ],
+        "better": "lower",
+        "plot": true
+      },
+      {
+        "label": "Correct answers",
+        "unit": "/48",
+        "places": 0,
+        "values": [
+          46,
+          46
+        ],
+        "better": "higher",
+        "plot": true,
+        "total": 48
+      },
+      {
+        "label": "Time for 48 questions",
+        "unit": "s",
+        "places": 0,
+        "values": [
+          306,
+          576
+        ],
+        "better": "lower"
+      },
+      {
+        "label": "Main file",
+        "unit": "GiB",
+        "places": 2,
+        "values": [
+          24.5,
+          38.16
+        ],
+        "better": "lower",
+        "source": "https://github.com/abliter8-ai/strata-fitq2-radeon/blob/bccc7c17dac69eb4a902ed5934317d5fba2ef143/README.md#L134-L143"
+      }
+    ],
+    "takeaway": "The smaller pack finished **4 minutes 30 seconds sooner**. Both answered 46 of 48 questions correctly. That tie tells us how they did on this set. Your coding, reasoning or long-document tasks may give a different result."
+  },
+  "revision_url": "https://github.com/abliter8-ai/strata-fitq2-radeon/tree/bccc7c17dac69eb4a902ed5934317d5fba2ef143",
+  "assets_used": [
+    {
+      "id": "brand.wordmark",
+      "label": "abliter8 wordmark",
+      "url": "https://artifacts.abliter8.ai/assets/brand/logo-mark-red.png",
+      "sha256": "dd7c0ec2e9eec30e8b734c358a84d4604dcb39a8a75f5458803ba7743d1265da"
+    },
+    {
+      "id": "brand.bitcount",
+      "label": "Bitcount Grid Single",
+      "url": "https://artifacts.abliter8.ai/assets/fonts/BitcountGridSingle.ttf",
+      "sha256": "34b019141e782d148ae1b71efc6966a27c5af9ad2a5d27f1e3e3de45cfc1b25a"
+    },
+    {
+      "id": "brand.github-sharing-card",
+      "label": "GitHub social template",
+      "url": "https://artifacts.abliter8.ai/a8-github/github-sharing-card.png",
+      "sha256": "723363f90af33cdf1d07322d082a66f4e2595d1f26edc75b935e9084bc351ea3"
+    },
+    {
+      "id": "platform.amd",
+      "label": "AMD",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/amd.png",
+      "sha256": "d7d862c417b94dcb1c19bc15de1c233b241710a2fcb40e516282c9bcda32882a"
+    },
+    {
+      "id": "model.mistral",
+      "label": "Mistral",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/mistral.png",
+      "sha256": "08168d8c61688cbd999b7553deba0c382096301ea0f36ef2797c3cd889b049d8"
+    }
+  ]
+}
