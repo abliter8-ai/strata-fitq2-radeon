@@ -16,7 +16,7 @@
 <a name="overview"></a>
 ## <img src="https://get.abliter8.ai/doc-assets/overview-intro.png" alt="Overview" height="58">
 
-**Start with 3.15 bpw and 128K context on a 24 GB card.** Compare it with 1.90 bpw to see how much expert traffic the smaller weights save on your machine. On a 16 GB card, start with 1.90. Both use a single GPU with system RAM for the experts that do not fit. On an external GPU, transfer speed and the cache hit rate matter as much as the card's local memory bandwidth.
+**On a 24 GB card (RX 7900 XTX), start with 1.90 bpw for daily speed and compare it with 3.15 bpw for maximum hard-reasoning fidelity.** On a physical 24 GB RX 7900 XTX, `1.90 bpw` keeps `97.59%` of active experts hot in VRAM (`73 tok/s`, `46/48` in `5 min 06 s`), while `3.15 bpw` trades speed (`49 tok/s`, `46/48` in `9 min 36 s`) for 6× lower KLD and shorter thinking chains on the hardest multi-step puzzles. On a 16 GB card, start with 1.90. Both use a single GPU with system RAM for the experts that do not fit. On an external GPU, transfer speed and the cache hit rate matter as much as the card's local memory bandwidth.
 
 The 3.15 checkpoint had **0.00406 median KLD** against the original model on a held-out response trace. The 1.90 checkpoint scored **0.02572** on that same trace. Lower means closer to the original token probabilities. Both sizes are public releases. The original preview weights have the same checksums, so existing downloads can be reused. **Strata runs the model directly, without kittyCart or retrieval.** The separate Basalt + kittyCart evaluation tests that combination and does not score this runner.
 
@@ -100,7 +100,36 @@ We used a **Radeon 8060S**, a 128K window, a 512-token timing prompt and 128 gen
 
 The earlier tester missed the sum-of-squares question on both packs with thinking closed. With 256 thinking tokens available, both scored 5/5 on the same small diagnostic. Using the quality settings above, the clean 1.90 and 3.15 packs also scored 5/5 both with and without two MTP drafts. Five questions are a quick check. Use the larger set for a quality decision.
 
-In the earlier tester with **8,192 actual prompt tokens** and the same 128K window and 24 GB budget, plain 1.90 reached 272.9 prefill and 40.5 decode tokens/s. Plain 3.15 reached 213.7 and 25.5 tokens/s. The RX 7900 XTX and RX 6800 still need measurements on the physical cards.
+In the earlier tester with **8,192 actual prompt tokens** and the same 128K window and 24 GB budget, plain 1.90 reached 272.9 prefill and 40.5 decode tokens/s. Plain 3.15 reached 213.7 and 25.5 tokens/s. The RX 6800 (16 GB) still needs physical-card measurements; initial community RX 7900 XTX (24 GB) results are below.
+
+### Physical RX 7900 XTX (24 GB) community results
+
+Community testing on a physical **24 GB RX 7900 XTX** (`gfx1100`, credit: `A 5G Tower`) evaluated both clean Strata packs on the full **48-question quality suite** (`quality.json`, `1,024`-token thinking cap) alongside reference cluster lanes on the same harness:
+
+| Model | Hardware | Correct answers | Total wall time (48 Qs) | Writing speed | Wait for first word |
+|---|---|---:|---:|---:|---:|
+| **NemoChonk 1.90 (`strata`)** | **1× RX 7900 XTX (24 GB)** | **46/48** | **5 min 06 s** | **73 tok/s** | **0.88 s** |
+| **NemoChonk 3.15 (`strata`)** | **1× RX 7900 XTX (24 GB)** | **46/48** | **9 min 36 s** | **49 tok/s** | **1.79 s** |
+| DeepSeek 4.1 1214 *(ref)* | 2× DGX Spark | 46/48 | 4 min 11 s | 57 tok/s | 0.27 s |
+| Qwen4 35B uncensored *(ref)* | 1× DGX Spark | 42/48 *(22/48 strict)* | 7 min 13 s | 43 tok/s | 0.21 s |
+
+- **1.90 vs 3.15 on 24 GB VRAM:** Both tiers tied at **46/48** with zero formatting penalties, while `1.90 bpw` ran **1.49× faster decode (`73` vs `49 tok/s`)** and finished **1.88× faster wall-clock (`5m 06s` vs `9m 36s`)** — matching the hot-expert coverage gap (`97.59%` vs `78.43%` resident in 16 GiB).
+- **Thinking-cap reruns on the hardest missed puzzles (`8,192`-token cap, 3 runs each):** All six misses across DeepSeek and both NemoChonk tiers under the original `1,024` cap occurred on cap-limited questions. Raising the cap to `8,192` revealed where `3.15` still separates from `1.90`:
+
+| Model | Hard question | Run 1 | Run 2 | Run 3 | Average thinking tokens |
+|---|---|---:|---:|---:|---:|
+| DeepSeek 4.1 1214 *(ref)* | Line-up | 2,904 | 2,165 | 3,440 | 2,836 |
+| **NemoChonk 3.15** | Line-up | 4,555 | 7,852 | 8,192 *(cap)* | **6,866+** |
+| **NemoChonk 3.15** | Logic | 3,043 | 1,926 | 2,353 | **2,441** |
+| **NemoChonk 1.90** | Line-up | 8,192 *(cap)* | 8,192 *(cap)* | 8,192 *(cap)* | **8,192+** |
+| **NemoChonk 1.90** | Hotel rooms | 3,062 | 6,233 | 5,483 | **4,926** |
+
+> [!NOTE]
+> **Pending follow-up RX 7900 XTX tests (results will be added here once returned):**
+> - **BreadChonk v3 paired pass (`--breadchonk`)** on `1.90` and `3.15` — testing whether the rank-32 adapter trims `1.90`'s thinking-token inflation on hard puzzles while preserving `73 tok/s` and `46+/48`.
+> - **Long-context pass (`8K` / `32K` actual prompt tokens inside `128K`–`256K` window)** — measuring real discrete-card prefill speed and how KV allocation affects the 16 GiB hot-expert cache hit rate.
+> - **`s125` MTP depth sweep (`--depths 0,1,2`)** — comparing plain greedy decode vs 1 and 2 draft tokens for end-to-end throughput and PCIe/OCuLink miss traffic.
+> - **RX 6800 (16 GB, `gfx1030`)** physical-card measurements.
 
 ### How 38.16 GiB fits on a 24 GB GPU
 
